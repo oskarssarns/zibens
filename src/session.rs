@@ -5,7 +5,9 @@ mod offer;
 use crate::invite::Invitation;
 use crate::network;
 use crate::security;
-use crate::transfer::{self, Progress, Selection};
+pub use crate::security::VerificationCode;
+pub use crate::transfer::Progress;
+use crate::transfer::{self, Selection};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -30,7 +32,7 @@ const CHALLENGE_LEN: usize = 16;
 #[derive(Clone)]
 pub struct Peer {
     pub id: u64,
-    pub code: String,
+    pub code: VerificationCode,
 }
 
 /// A snapshot contains only the data appropriate to the current screen.
@@ -51,7 +53,7 @@ pub enum State {
     },
     Connecting,
     Verifying {
-        code: String,
+        code: VerificationCode,
     },
     Transferring {
         progress: Option<Progress>,
@@ -76,6 +78,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 pub struct Session {
     job: Arc<Job>,
     commands: Option<SyncSender<Command>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Session {
@@ -83,6 +86,7 @@ impl Session {
         Self {
             job: Arc::new(Job::new(Arc::new(wake), State::Idle)),
             commands: None,
+            worker: None,
         }
     }
 
@@ -91,9 +95,14 @@ impl Session {
     }
 
     pub fn select(&mut self, paths: Vec<PathBuf>) {
-        if matches!(self.job.inner().state, State::Ready { .. }) {
-            self.command(Command::Select(paths));
-            return;
+        {
+            let mut inner = self.job.inner();
+            if matches!(inner.state, State::Ready { .. }) {
+                if self.command(Command::Select(paths)) {
+                    inner.state = State::Preparing;
+                }
+                return;
+            }
         }
         self.start(State::Preparing, move |job, commands| {
             let mut paths = paths;
@@ -118,8 +127,9 @@ impl Session {
     }
 
     pub fn create_offer(&mut self) {
-        if matches!(self.job.inner().state, State::Ready { .. }) {
-            self.command(Command::Create);
+        let mut inner = self.job.inner();
+        if matches!(inner.state, State::Ready { .. }) && self.command(Command::Create) {
+            inner.state = State::Opening;
         }
     }
 
@@ -130,11 +140,9 @@ impl Session {
     }
 
     /// The ID comes from the comparison screen that the user approved or rejected.
-    pub fn decide(&self, id: u64, approve: bool) {
-        if matches!(&self.job.inner().state, State::Offering { peer: Some(peer), .. } if peer.id == id)
-        {
-            self.command(Command::Decide { id, approve });
-        }
+    pub fn decide(&self, id: u64, approve: bool) -> bool {
+        matches!(&self.job.inner().state, State::Offering { peer: Some(peer), .. } if peer.id == id)
+            && self.command(Command::Decide { id, approve })
     }
 
     pub fn cancel(&mut self) {
@@ -149,10 +157,10 @@ impl Session {
         }
     }
 
-    fn command(&self, command: Command) {
-        if let Some(sender) = &self.commands {
-            let _ = sender.try_send(command);
-        }
+    fn command(&self, command: Command) -> bool {
+        self.commands
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(command).is_ok())
     }
 
     fn start<F>(&mut self, state: State, run: F)
@@ -172,8 +180,9 @@ impl Session {
                 let result = run(&job, receiver);
                 job.finish(result);
             });
-        if let Err(error) = spawned {
-            self.job.finish(Err(error));
+        match spawned {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => self.job.finish(Err(error)),
         }
     }
 }
@@ -181,6 +190,11 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel();
+        self.commands.take();
+        // Finish dropping temporary files and gateway leases before process exit.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

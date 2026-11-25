@@ -6,4 +6,4 @@ mod network;
 mod protocol;
 mod security;
 pub mod session;
-pub mod transfer;
+mod transfer;

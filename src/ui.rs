@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, FontId, RichText, Ui};
 use rfd::FileDialog;
-use zibens::session::{Peer, Session, State};
-use zibens::transfer::Progress;
+use zibens::session::{Peer, Progress, Session, State, VerificationCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draft {
@@ -110,11 +109,11 @@ impl Desktop {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let ready = self.destination.is_some() && !self.invitation.trim().is_empty();
-            if ui.add_enabled(ready, primary("Connect")).clicked() {
-                if let Some(path) = self.destination.clone() {
-                    self.session
-                        .connect(std::mem::take(&mut self.invitation), path);
-                }
+            if ui.add_enabled(ready, primary("Connect")).clicked()
+                && let Some(path) = self.destination.clone()
+            {
+                self.session
+                    .connect(std::mem::take(&mut self.invitation), path);
             }
             if ui.button("Back").clicked() {
                 self.invitation.clear();
@@ -199,12 +198,10 @@ impl Desktop {
             ui.label("Invitation expired.");
         } else if let Some(peer) = peer {
             self.request(ui, peer);
+        } else if self.displayed_peer.is_some() {
+            ui.label("The previous request has ended. Waiting for a receiver…");
         } else {
-            if self.displayed_peer.is_some() {
-                ui.label("The previous request has ended. Waiting for a receiver…");
-            } else {
-                ui.label("Waiting for a receiver…");
-            }
+            ui.label("Waiting for a receiver…");
         }
         self.cancel_button(ui);
         if !remaining.is_zero() {
@@ -234,12 +231,10 @@ impl Desktop {
             ui.add_enabled_ui(!self.decision_sent, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(primary("Approve and send")).clicked() {
-                        self.decision_sent = true;
-                        self.session.decide(peer.id, true);
+                        self.decision_sent = self.session.decide(peer.id, true);
                     }
                     if ui.button("Reject request").clicked() {
-                        self.decision_sent = true;
-                        self.session.decide(peer.id, false);
+                        self.decision_sent = self.session.decide(peer.id, false);
                     }
                 });
             });
@@ -322,10 +317,10 @@ impl Desktop {
                     "Session ended"
                 });
                 ui.label(message);
-                if self.draft == Draft::Receive {
-                    if let Some(folder) = &self.destination {
-                        ui.label(format!("Destination folder: {}", folder.display()));
-                    }
+                if self.draft == Draft::Receive
+                    && let Some(folder) = &self.destination
+                {
+                    ui.label(format!("Destination folder: {}", folder.display()));
                 }
                 if ui.add(primary("Done")).clicked() {
                     self.session.reset();
@@ -354,11 +349,11 @@ impl eframe::App for Desktop {
     }
 }
 
-fn verification_code(ui: &mut Ui, code: &str) {
+fn verification_code(ui: &mut Ui, code: &VerificationCode) {
     ui.strong("Compare these symbols in order");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            for pair in code.split("  ") {
+            for &pair in code {
                 ui.label(RichText::new(pair).size(19.0).strong());
             }
         });
