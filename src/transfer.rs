@@ -1,12 +1,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 use same_file::Handle;
-use tempfile::{Builder, NamedTempFile};
 
-use crate::protocol::{FileInfo, MAX_FILES, MAX_NAME_BYTES, Manifest, Refusal, Signal};
+use crate::protocol::{FileInfo, MAX_FILES, Manifest, Refusal, Signal};
+
+mod destination;
+pub(crate) use destination::Destination;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -66,7 +69,7 @@ impl Source {
 }
 
 /// Holds the exact file handles selected by the sender until the offer ends.
-pub struct Selection {
+pub(crate) struct Selection {
     sources: Vec<Source>,
     manifest: Manifest,
 }
@@ -181,7 +184,7 @@ fn unconfirmed(error: io::Error) -> io::Error {
     )
 }
 
-pub fn send(
+pub(crate) fn send(
     stream: &mut (impl Read + Write),
     selection: &mut Selection,
     mut progress: impl FnMut(Progress),
@@ -242,9 +245,10 @@ fn send_file(
     }
 }
 
-pub fn receive(
+pub(crate) fn receive(
     stream: &mut (impl Read + Write),
-    destination: &Path,
+    destination: &Destination,
+    cancelled: &AtomicBool,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<String> {
     let manifest = Manifest::read_from(stream).map_err(|err| {
@@ -252,10 +256,6 @@ pub fn receive(
         io::Error::new(err.kind(), format!("No files saved. {err}"))
     })?;
     let count = manifest.files.len();
-    let destination = fs::canonicalize(destination).map_err(|err| {
-        let _ = Signal::Failed(Refusal::from_error(&err)).write_to(stream, 0);
-        interrupted(0, count, "destination selection", err)
-    })?;
     let mut buffer = vec![0; BUFFER_SIZE];
     let mut previous_bytes = 0;
     for (index, file) in manifest.files.iter().enumerate() {
@@ -263,7 +263,8 @@ pub fn receive(
         receive_file(
             stream,
             file,
-            &destination,
+            destination,
+            cancelled,
             &mut buffer,
             state,
             &mut progress,
@@ -292,62 +293,17 @@ pub fn receive(
 fn receive_file(
     stream: &mut (impl Read + Write),
     file: &FileInfo,
-    destination: &Path,
+    destination: &Destination,
+    cancelled: &AtomicBool,
     buffer: &mut [u8],
     state: Progress,
     progress: &mut impl FnMut(Progress),
 ) -> io::Result<()> {
     Signal::Start.expect(stream, file.id)?;
-    let mut temporary = Builder::new()
-        .prefix(".zibens-")
-        .suffix(".part")
-        .tempfile_in(destination)?;
+    let mut temporary = destination.stage()?;
     Signal::Ready.write_to(stream, file.id)?;
-    copy_bytes(stream, temporary.as_file_mut(), buffer, state, progress)?;
+    copy_bytes(stream, &mut temporary.file, buffer, state, progress)?;
     Signal::End.expect(stream, file.id)?;
-    temporary.as_file().sync_all()?;
-    publish(temporary, destination, &file.name)
-}
-
-fn publish(mut temporary: NamedTempFile, destination: &Path, name: &str) -> io::Result<()> {
-    // Each attempt is a no-overwrite operation, even if another application
-    // creates the same name while the transfer is in progress.
-    for number in 0..=10_000 {
-        let target = if number == 0 {
-            name.to_owned()
-        } else {
-            numbered_name(name, number)
-        };
-        match temporary.persist_noclobber(destination.join(target)) {
-            Ok(_) => return Ok(()),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => temporary = err.file,
-            Err(err) => return Err(err.error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "No unused numbered file name was available.",
-    ))
-}
-
-fn numbered_name(name: &str, number: u32) -> String {
-    let (stem, extension) = name
-        .rfind('.')
-        .filter(|&index| index > 0)
-        .map(|index| name.split_at(index))
-        .unwrap_or((name, ""));
-    let suffix = format!(" ({number})");
-    let available = MAX_NAME_BYTES - suffix.len();
-    // Reserve room for at least one UTF-8 scalar of the original stem.
-    let extension = prefix(extension, available - 4);
-    let stem = prefix(stem, available - extension.len());
-    format!("{stem}{suffix}{extension}")
-}
-
-fn prefix(value: &str, max_bytes: usize) -> &str {
-    let mut end = value.len().min(max_bytes);
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    temporary.file.sync_all()?;
+    temporary.publish(&file.name, cancelled)
 }

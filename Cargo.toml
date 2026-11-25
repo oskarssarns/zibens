@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+cap-std = "3.4"
 dirs = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 if-addrs = "0.14"
@@ -19,10 +20,13 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 same-file = "1"
 subtle = "2.6"
-tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [profile.release]
 opt-level = "s"
