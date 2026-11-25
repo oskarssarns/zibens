@@ -25,6 +25,7 @@ const CONFIRM: u8 = 1;
 const PRESENT: u8 = 2;
 const APPROVED: u8 = 3;
 const DECLINED: u8 = 4;
+const CHALLENGE_LEN: usize = 16;
 
 #[derive(Clone)]
 pub struct Peer {
@@ -308,15 +309,24 @@ fn receive(job: &Arc<Job>, link: String, destination: PathBuf) -> io::Result<Str
             Ok((stream, code, guard))
         })?;
     drop(invitation);
-    socket_timeouts(&stream.sock, OFFER_LIFETIME)?;
     job.publish(State::Verifying { code })?;
-    match read_byte(&mut stream)? {
+    let reply = security::client_until(&mut stream, Instant::now() + OFFER_LIFETIME, |io| {
+        read_byte(io)
+    })?;
+    match reply {
         DECLINED => return Err(io::Error::other("The sender declined this connection.")),
-        CONFIRM => write_byte(&mut stream, PRESENT)?,
+        CONFIRM => {}
         _ => return Err(io::Error::other("Unexpected approval message.")),
     }
-    socket_timeouts(&stream.sock, CONFIRM_TIMEOUT)?;
-    if read_byte(&mut stream)? != APPROVED {
+    let decision = security::client_until(&mut stream, Instant::now() + CONFIRM_TIMEOUT, |io| {
+        let mut challenge = [0; CHALLENGE_LEN];
+        io.read_exact(&mut challenge)?;
+        io.write_all(&[PRESENT])?;
+        io.write_all(&challenge)?;
+        io.flush()?;
+        read_byte(io)
+    })?;
+    if decision != APPROVED {
         return Err(io::Error::other(
             "The sender did not approve this connection.",
         ));
@@ -331,13 +341,13 @@ fn socket_timeouts(socket: &TcpStream, duration: Duration) -> io::Result<()> {
     socket.set_write_timeout(Some(duration))
 }
 
-fn read_byte(stream: &mut impl Read) -> io::Result<u8> {
+fn read_byte(stream: &mut (impl Read + ?Sized)) -> io::Result<u8> {
     let mut byte = [0];
     stream.read_exact(&mut byte)?;
     Ok(byte[0])
 }
 
-fn write_byte(stream: &mut impl Write, byte: u8) -> io::Result<()> {
+fn write_byte(stream: &mut (impl Write + ?Sized), byte: u8) -> io::Result<()> {
     stream.write_all(&[byte])?;
     stream.flush()
 }
