@@ -26,6 +26,9 @@ const DATA_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) type SenderStream = StreamOwned<ServerConnection, TcpStream>;
 pub(crate) type ReceiverStream = StreamOwned<ClientConnection, TcpStream>;
 
+/// Six ordered symbols, each with its stable spoken name.
+pub type VerificationCode = [&'static str; 6];
+
 pub(crate) trait TlsIo: Read + Write {}
 impl<T: Read + Write> TlsIo for T {}
 
@@ -86,7 +89,7 @@ impl Credentials {
         &self,
         socket: TcpStream,
         secret: &[u8; 32],
-    ) -> io::Result<(SenderStream, String)> {
+    ) -> io::Result<(SenderStream, VerificationCode)> {
         let mut conn = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
         let mut timed = DeadlineSocket::new(&socket, Instant::now() + HANDSHAKE_LIMIT);
         finish_handshake(&mut conn, &mut timed)?;
@@ -110,7 +113,7 @@ impl Credentials {
 pub(crate) fn connect(
     socket: TcpStream,
     invite: &Invitation,
-) -> io::Result<(ReceiverStream, String)> {
+) -> io::Result<(ReceiverStream, VerificationCode)> {
     let provider = Arc::new(default_provider());
     let verifier = PinnedCertificate {
         fingerprint: invite.fingerprint,
@@ -217,7 +220,7 @@ fn finish_handshake<S>(
     Ok(())
 }
 
-fn verification_code<S>(conn: &ConnectionCommon<S>) -> io::Result<String> {
+fn verification_code<S>(conn: &ConnectionCommon<S>) -> io::Result<VerificationCode> {
     // Six independent five-bit indices give 30 displayed bits. Table order, names,
     // exporter label and context are part of the v1 wire protocol.
     const SYMBOLS: [&str; 32] = [
@@ -257,9 +260,7 @@ fn verification_code<S>(conn: &ConnectionCommon<S>) -> io::Result<String> {
     let material = conn
         .export_keying_material([0; 6], EXPORT_LABEL, Some(ALPN))
         .map_err(io::Error::other)?;
-    Ok(material
-        .map(|byte| SYMBOLS[usize::from(byte & 31)])
-        .join("  "))
+    Ok(material.map(|byte| SYMBOLS[usize::from(byte & 31)]))
 }
 
 fn set_data_timeout(socket: &TcpStream) -> io::Result<()> {

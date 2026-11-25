@@ -13,12 +13,11 @@ use crate::invite::MAX_ENDPOINTS;
 pub(crate) struct Listener {
     sockets: Vec<TcpListener>,
     endpoints: Vec<SocketAddr>,
-    // Dropping this sender wakes the gateway worker and releases its mapping.
-    _lease: Option<mpsc::Sender<()>>,
+    _lease: Option<GatewayLease>,
 }
 
 impl Listener {
-    pub(crate) fn bind() -> io::Result<Self> {
+    pub(crate) fn bind(cancelled: &AtomicBool) -> io::Result<Self> {
         let interfaces = get_if_addrs()?;
         let mut endpoints = Vec::new();
         let mut sockets = Vec::new();
@@ -72,7 +71,13 @@ impl Listener {
                     .iter()
                     .any(|a| a.is_ipv4() && !a.ip().is_loopback())
             })
-            .and_then(|port| start_mapping(port, interfaces));
+            .and_then(|port| start_mapping(port, interfaces, cancelled));
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Offer cancelled",
+            ));
+        }
         // Reserve room for a local route, a native public route and a mapped route
         // even on hosts with many VPN adapters or temporary IPv6 addresses.
         let mut selected = Vec::new();
@@ -81,10 +86,10 @@ impl Listener {
                 selected.push(address);
             }
         }
-        if let Some((mapped, _)) = &lease
-            && !selected.contains(mapped)
+        if let Some(mapping) = &lease
+            && !selected.contains(&mapping.external)
         {
-            selected.push(*mapped);
+            selected.push(mapping.external);
         }
         for address in endpoints {
             if selected.len() == MAX_ENDPOINTS {
@@ -97,7 +102,7 @@ impl Listener {
         Ok(Self {
             sockets,
             endpoints: selected,
-            _lease: lease.map(|(_, stop)| stop),
+            _lease: lease,
         })
     }
 
@@ -258,27 +263,65 @@ fn on_local_subnet(ip: IpAddr, interfaces: &[Interface]) -> bool {
 // offer and the number of live mapping workers, even if a gateway stops replying.
 static MAPPING_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-fn start_mapping(port: u16, interfaces: Vec<Interface>) -> Option<(SocketAddr, mpsc::Sender<()>)> {
-    if MAPPING_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+struct GatewayLease {
+    external: SocketAddr,
+    stop: mpsc::Sender<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+impl Drop for GatewayLease {
+    fn drop(&mut self) {
+        // Runs on the offer worker. Give the gateway time to delete the mapping
+        // on ordinary shutdown. Its finite lease covers an unresponsive router.
+        let _ = self.stop.send(());
+        let _ = self.finished.recv_timeout(Duration::from_millis(750));
+    }
+}
+
+fn start_mapping(
+    port: u16,
+    interfaces: Vec<Interface>,
+    cancelled: &AtomicBool,
+) -> Option<GatewayLease> {
+    if cancelled.load(Ordering::Acquire)
+        || MAPPING_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
     {
         return None;
     }
     let (ready, result) = mpsc::sync_channel(0);
     let (stop, stopped) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("zibens-gateway".into())
         .spawn(move || {
             mapping_worker(port, &interfaces, ready, stopped);
             MAPPING_IN_PROGRESS.store(false, Ordering::Release);
+            let _ = done.send(());
         });
     if worker.is_err() {
         MAPPING_IN_PROGRESS.store(false, Ordering::Release);
         return None;
     }
-    let external = result.recv_timeout(Duration::from_secs(4)).ok()?;
-    Some((external, stop))
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !cancelled.load(Ordering::Acquire) {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match result.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(external) => {
+                return Some(GatewayLease {
+                    external,
+                    stop,
+                    finished,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Disconnecting both channels prevents a late discovery from publishing
+    // the mapping. The worker removes one that was already being created.
+    None
 }
 
 fn mapping_worker(
@@ -296,7 +339,9 @@ fn mapping_worker(
     let Ok(gateway) = search_gateway(options) else {
         return;
     };
-    if !on_local_subnet(gateway.addr.ip(), interfaces) {
+    if stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
+        || !on_local_subnet(gateway.addr.ip(), interfaces)
+    {
         return;
     }
     let Ok(route) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {

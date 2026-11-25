@@ -20,7 +20,7 @@ const ACCEPT_INTERVAL: Duration = Duration::from_millis(120);
 struct Candidate {
     stream: SenderStream,
     guard: TrackedSocket,
-    code: String,
+    code: security::VerificationCode,
 }
 
 impl Candidate {
@@ -34,7 +34,9 @@ impl Candidate {
         self.stream.sock.set_nonblocking(false)?;
         let deadline = expires_at.min(Instant::now() + CONFIRM_TIMEOUT);
         let mut challenge = [0; super::CHALLENGE_LEN];
-        SystemRandom::new().fill(&mut challenge).map_err(|_| io::Error::other("Could not verify that the receiver is still connected."))?;
+        SystemRandom::new().fill(&mut challenge).map_err(|_| {
+            io::Error::other("Could not verify that the receiver is still connected.")
+        })?;
         security::server_until(&mut self.stream, deadline, |io| {
             io.write_all(&[CONFIRM])?;
             io.write_all(&challenge)?;
@@ -73,7 +75,7 @@ impl Offer {
     fn show(&self, job: &Job, candidate: Option<&Candidate>) -> io::Result<()> {
         let peer = candidate.map(|c| Peer {
             id: c.guard.id,
-            code: c.code.clone(),
+            code: c.code,
         });
         job.publish(State::Offering {
             link: self.link.clone(),
@@ -214,7 +216,7 @@ pub(super) fn send(
     mut selection: Selection,
 ) -> io::Result<String> {
     job.publish(State::Opening)?;
-    let mut listener = Listener::bind()?;
+    let mut listener = Listener::bind(&job.cancelled)?;
     let offer = Offer::new(&listener)?;
     offer.show(job, None)?;
     let mut receiver = offer.await_receiver(job, &listener, commands)?;
