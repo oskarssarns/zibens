@@ -1,0 +1,31 @@
+[package]
+name = "zibens"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Direct, sender-approved desktop file transfers"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+dirs = "6"
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+if-addrs = "0.14"
+igd-next = "0.18"
+# Application code is Rust. Both TLS crates share ring, which includes C and assembly.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rfd = "0.15"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+same-file = "1"
+subtle = "2.6"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
