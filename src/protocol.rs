@@ -64,16 +64,14 @@ fn valid_name(name: &str) -> bool {
         ) {
             return false;
         }
-        if let Some(number) = device
+        let port = device
             .strip_prefix("COM")
-            .or_else(|| device.strip_prefix("LPT"))
-        {
-            if matches!(
-                number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            ) {
-                return false;
-            }
+            .or_else(|| device.strip_prefix("LPT"));
+        if matches!(
+            port,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        ) {
+            return false;
         }
     }
     true

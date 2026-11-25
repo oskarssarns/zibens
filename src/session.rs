@@ -311,11 +311,9 @@ impl Drop for TrackedSocket {
 }
 
 fn receive(job: &Arc<Job>, link: String, destination: PathBuf) -> io::Result<String> {
-    if !destination.metadata()?.is_dir() {
-        return Err(io::Error::other("Choose a folder for the received files."));
-    }
     let invitation = Invitation::parse(&link)?;
     drop(link);
+    let destination = transfer::Destination::open(&destination)?;
     let (mut stream, code, _guard) =
         network::dial(&invitation.endpoints, &job.cancelled, |socket| {
             let guard = job.track(&socket)?;
@@ -347,7 +345,9 @@ fn receive(job: &Arc<Job>, link: String, destination: PathBuf) -> io::Result<Str
     }
     socket_timeouts(&stream.sock, TRANSFER_IDLE_TIMEOUT)?;
     job.publish(State::Transferring { progress: None })?;
-    transfer::receive(&mut stream, &destination, |p| job.progress(p))
+    transfer::receive(&mut stream, &destination, &job.cancelled, |p| {
+        job.progress(p)
+    })
 }
 
 fn socket_timeouts(socket: &TcpStream, duration: Duration) -> io::Result<()> {

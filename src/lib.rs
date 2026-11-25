@@ -1,5 +1,5 @@
 //! Direct file sharing with a single-use, sender-approved encrypted connection.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod invite;
 mod network;
