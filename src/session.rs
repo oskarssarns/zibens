@@ -4,6 +4,7 @@ mod offer;
 
 use crate::invite::Invitation;
 use crate::network;
+use crate::protocol::Manifest;
 use crate::security;
 pub use crate::security::VerificationCode;
 pub use crate::transfer::Progress;
@@ -11,9 +12,9 @@ use crate::transfer::{self, Selection};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 const OFFER_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// The sender is already waiting for the first file's Ready signal.
+const RECEIVE_REVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 // These messages precede the file protocol. A confirmation round trip detects
 // a receiver that disconnected while the sender was comparing the symbols.
 const CONFIRM: u8 = 1;
@@ -55,6 +58,11 @@ pub enum State {
     Verifying {
         code: VerificationCode,
     },
+    ReviewIncoming {
+        files: Arc<[(String, u64)]>,
+        total_bytes: u64,
+        destination: PathBuf,
+    },
     Transferring {
         progress: Option<Progress>,
     },
@@ -69,6 +77,7 @@ enum Command {
     Select(Vec<PathBuf>),
     Create,
     Decide { id: u64, approve: bool },
+    AcceptIncoming,
     Cancel,
 }
 
@@ -134,9 +143,15 @@ impl Session {
     }
 
     pub fn connect(&mut self, invitation: String, destination: PathBuf) {
-        self.start(State::Connecting, move |job, _| {
-            receive(job, invitation, destination)
+        self.start(State::Connecting, move |job, commands| {
+            receive(job, commands, invitation, destination)
         });
+    }
+
+    pub fn accept_incoming(&self) {
+        if matches!(self.job.inner().state, State::ReviewIncoming { .. }) {
+            self.command(Command::AcceptIncoming);
+        }
     }
 
     /// The ID comes from the comparison screen that the user approved or rejected.
@@ -310,10 +325,15 @@ impl Drop for TrackedSocket {
     }
 }
 
-fn receive(job: &Arc<Job>, link: String, destination: PathBuf) -> io::Result<String> {
+fn receive(
+    job: &Arc<Job>,
+    commands: Receiver<Command>,
+    link: String,
+    path: PathBuf,
+) -> io::Result<String> {
     let invitation = Invitation::parse(&link)?;
     drop(link);
-    let destination = transfer::Destination::open(&destination)?;
+    let destination = transfer::Destination::open(&path)?;
     let (mut stream, code, _guard) =
         network::dial(&invitation.endpoints, &job.cancelled, |socket| {
             let guard = job.track(&socket)?;
@@ -345,9 +365,41 @@ fn receive(job: &Arc<Job>, link: String, destination: PathBuf) -> io::Result<Str
     }
     socket_timeouts(&stream.sock, TRANSFER_IDLE_TIMEOUT)?;
     job.publish(State::Transferring { progress: None })?;
-    transfer::receive(&mut stream, &destination, &job.cancelled, |p| {
-        job.progress(p)
-    })
+    transfer::receive(
+        &mut stream,
+        &destination,
+        &job.cancelled,
+        |manifest| review_incoming(job, commands, &path, manifest),
+        |p| job.progress(p),
+    )
+}
+
+fn review_incoming(
+    job: &Job,
+    commands: Receiver<Command>,
+    path: &Path,
+    manifest: &Manifest,
+) -> io::Result<()> {
+    let expires_at = Instant::now() + RECEIVE_REVIEW_TIMEOUT;
+    job.publish(State::ReviewIncoming {
+        files: manifest
+            .files
+            .iter()
+            .map(|file| (file.name.clone(), file.size))
+            .collect(),
+        total_bytes: manifest.total_size,
+        destination: path.to_owned(),
+    })?;
+    match commands.recv_timeout(expires_at.saturating_duration_since(Instant::now())) {
+        Ok(Command::AcceptIncoming) if Instant::now() < expires_at => {
+            job.publish(State::Transferring { progress: None })
+        }
+        Ok(Command::AcceptIncoming) | Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The time to accept these files ran out.",
+        )),
+        _ => Err(cancelled()),
+    }
 }
 
 fn socket_timeouts(socket: &TcpStream, duration: Duration) -> io::Result<()> {

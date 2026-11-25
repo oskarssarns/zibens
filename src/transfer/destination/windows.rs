@@ -6,8 +6,10 @@ use std::ptr;
 
 use cap_std::fs::Dir;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileRenameInformation, NtSetInformationFile,
+    FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileFsFullSizeInformation,
+    FileRenameInformation, NtQueryVolumeInformationFile, NtSetInformationFile,
 };
+use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
@@ -15,6 +17,32 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::MAX_NAME_BYTES;
+
+pub(super) fn available_space(directory: &Dir) -> io::Result<u64> {
+    let mut info = FILE_FS_FULL_SIZE_INFORMATION::default();
+    let mut result = IO_STATUS_BLOCK::default();
+    // SAFETY: The directory has a synchronous handle. Both output buffers
+    // remain live and match the sizes and types for this information class.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            directory.as_raw_handle(),
+            &mut result,
+            ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_FS_FULL_SIZE_INFORMATION>() as u32,
+            FileFsFullSizeInformation,
+        )
+    };
+    if status < 0 {
+        // SAFETY: All NTSTATUS values may be passed to this conversion.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    let available_units = u64::try_from(info.CallerAvailableAllocationUnits).unwrap_or(0);
+    Ok(available_units
+        .saturating_mul(u64::from(info.SectorsPerAllocationUnit))
+        .saturating_mul(u64::from(info.BytesPerSector)))
+}
 
 // FILE_RENAME_INFORMATION ends in a variable-length array. The protocol's
 // UTF-8 length bound is also an upper bound on the number of UTF-16 units.

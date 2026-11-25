@@ -168,7 +168,7 @@ impl Refusal {
     pub fn description(self) -> &'static str {
         match self {
             Self::Invalid => "The receiver rejected the transfer data or a file name.",
-            Self::Space => "The receiver ran out of storage space.",
+            Self::Space => "The receiver has insufficient free storage space.",
             Self::Permission => "The receiver lacks permission to save the file.",
             Self::Storage => "The receiver could not save the file.",
         }
