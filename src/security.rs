@@ -26,6 +26,29 @@ const DATA_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) type SenderStream = StreamOwned<ServerConnection, TcpStream>;
 pub(crate) type ReceiverStream = StreamOwned<ClientConnection, TcpStream>;
 
+pub(crate) trait TlsIo: Read + Write {}
+impl<T: Read + Write> TlsIo for T {}
+
+/// Run a sender approval exchange within one deadline, including every TLS record fragment.
+pub(crate) fn server_until<T>(
+    stream: &mut SenderStream,
+    deadline: Instant,
+    exchange: impl FnOnce(&mut dyn TlsIo) -> io::Result<T>,
+) -> io::Result<T> {
+    DeadlineSocket::new(&stream.sock, deadline)
+        .run(|socket| exchange(&mut Stream::new(&mut stream.conn, socket)))
+}
+
+/// Run a receiver approval exchange within one deadline and restore data timeouts on success.
+pub(crate) fn client_until<T>(
+    stream: &mut ReceiverStream,
+    deadline: Instant,
+    exchange: impl FnOnce(&mut dyn TlsIo) -> io::Result<T>,
+) -> io::Result<T> {
+    DeadlineSocket::new(&stream.sock, deadline)
+        .run(|socket| exchange(&mut Stream::new(&mut stream.conn, socket)))
+}
+
 #[derive(Clone)]
 pub(crate) struct Credentials {
     config: Arc<ServerConfig>,
@@ -65,7 +88,7 @@ impl Credentials {
         secret: &[u8; 32],
     ) -> io::Result<(SenderStream, String)> {
         let mut conn = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
-        let mut timed = DeadlineSocket::new(&socket);
+        let mut timed = DeadlineSocket::new(&socket, Instant::now() + HANDSHAKE_LIMIT);
         finish_handshake(&mut conn, &mut timed)?;
         let mut tls = Stream::new(&mut conn, &mut timed);
         let mut presented = [0; 32];
@@ -105,7 +128,7 @@ pub(crate) fn connect(
     config.enable_sni = false;
     let name = ServerName::try_from(SERVER_NAME).map_err(io::Error::other)?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-    let mut timed = DeadlineSocket::new(&socket);
+    let mut timed = DeadlineSocket::new(&socket, Instant::now() + HANDSHAKE_LIMIT);
     finish_handshake(&mut conn, &mut timed)?;
     let mut tls = Stream::new(&mut conn, &mut timed);
     tls.write_all(&invite.secret)?;
@@ -244,19 +267,24 @@ fn set_data_timeout(socket: &TcpStream) -> io::Result<()> {
     socket.set_write_timeout(Some(DATA_TIMEOUT))
 }
 
-// A peer sending fragments must not renew the handshake's time budget. Enforce
-// the absolute deadline even inside rustls's inner read and write loops.
+// Recompute the remaining budget inside rustls's read and write loops.
 struct DeadlineSocket<'a> {
     socket: &'a TcpStream,
     expires: Instant,
 }
 
 impl<'a> DeadlineSocket<'a> {
-    fn new(socket: &'a TcpStream) -> Self {
-        Self {
-            socket,
-            expires: Instant::now() + HANDSHAKE_LIMIT,
-        }
+    fn new(socket: &'a TcpStream, expires: Instant) -> Self {
+        Self { socket, expires }
+    }
+
+    fn run<T>(mut self, operation: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        // Rustls can satisfy a read from buffered plaintext without touching the socket.
+        self.remaining()?;
+        let result = operation(&mut self)?;
+        self.remaining()?;
+        set_data_timeout(self.socket)?;
+        Ok(result)
     }
 
     fn remaining(&self) -> io::Result<Duration> {
@@ -264,7 +292,10 @@ impl<'a> DeadlineSocket<'a> {
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "Connection handshake timed out")
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Secure connection deadline expired",
+                )
             })
     }
 }

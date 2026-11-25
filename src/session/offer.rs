@@ -4,8 +4,9 @@ use super::{
 };
 use crate::invite::Invitation;
 use crate::network::Listener;
-use crate::security::{Credentials, SenderStream};
+use crate::security::{self, Credentials, SenderStream};
 use crate::transfer::{self, Selection};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
 use std::net::Shutdown;
 use std::sync::Arc;
@@ -29,11 +30,22 @@ impl Candidate {
         matches!(self.stream.sock.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 
-    fn confirm(&mut self) -> io::Result<bool> {
+    fn confirm(&mut self, expires_at: Instant) -> io::Result<bool> {
         self.stream.sock.set_nonblocking(false)?;
-        socket_timeouts(&self.stream.sock, CONFIRM_TIMEOUT)?;
-        write_byte(&mut self.stream, CONFIRM)?;
-        Ok(read_byte(&mut self.stream)? == PRESENT)
+        let deadline = expires_at.min(Instant::now() + CONFIRM_TIMEOUT);
+        let mut challenge = [0; super::CHALLENGE_LEN];
+        SystemRandom::new().fill(&mut challenge).map_err(|_| io::Error::other("Could not verify that the receiver is still connected."))?;
+        security::server_until(&mut self.stream, deadline, |io| {
+            io.write_all(&[CONFIRM])?;
+            io.write_all(&challenge)?;
+            io.flush()?;
+            if read_byte(io)? != PRESENT {
+                return Ok(false);
+            }
+            let mut response = [0; super::CHALLENGE_LEN];
+            io.read_exact(&mut response)?;
+            Ok(response == challenge)
+        })
     }
 }
 
@@ -170,7 +182,7 @@ impl Offer {
                         if pending.as_ref().is_some_and(|c| c.guard.id == id) =>
                     {
                         if let Some(mut candidate) = pending.take() {
-                            if approve && candidate.confirm().unwrap_or(false) {
+                            if approve && candidate.confirm(self.expires_at).unwrap_or(false) {
                                 self.consume(job, id)?;
                                 return Ok(candidate);
                             }
