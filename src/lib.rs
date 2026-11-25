@@ -1,0 +1,9 @@
+//! Direct file sharing with a single-use, sender-approved encrypted connection.
+#![deny(unsafe_code)]
+
+mod invite;
+mod network;
+mod protocol;
+mod security;
+pub mod session;
+mod transfer;
