@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Zibens
+Comment=Send files directly and securely
+Exec=zibens
+Icon=local.zibens
+Terminal=false
+Categories=Network;FileTransfer;

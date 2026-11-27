@@ -6,6 +6,21 @@ license = "MIT"
 description = "Direct, sender-approved desktop file transfers"
 publish = false
 
+[package.metadata.bundle]
+name = "Zibens"
+identifier = "local.zibens"
+icon = ["assets/icons/zibens.icns", "assets/icons/zibens-256.png"]
+
+[package.metadata.deb]
+section = "net"
+copyright = "2026, Oskars"
+license-file = ["LICENSE", "0"]
+assets = [
+    ["target/release/zibens", "usr/bin/zibens", "755"],
+    ["packaging/linux/local.zibens.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/zibens-256.png", "usr/share/icons/hicolor/256x256/apps/local.zibens.png", "644"],
+]
+
 [dependencies]
 base64 = "0.22"
 cap-std = "3.4"
@@ -20,6 +35,9 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 same-file = "1"
 subtle = "2.6"
+
+[build-dependencies]
+embed-resource = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
