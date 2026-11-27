@@ -4541,6 +4541,7 @@ dependencies = [
  "rustls",
  "same-file",
  "subtle",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

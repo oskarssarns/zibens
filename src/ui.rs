@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, FontId, RichText, Ui};
@@ -129,33 +129,36 @@ impl Desktop {
             file_count(files.len()),
             bytes(total)
         ));
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("selected_files")
-                .max_height(156.0)
-                .auto_shrink([false, true])
-                .show_rows(
-                    ui,
-                    ui.text_style_height(&egui::TextStyle::Body),
-                    files.len(),
-                    |ui, rows| {
-                        for index in rows {
-                            let (name, size) = &files[index];
-                            ui.horizontal(|ui| {
-                                ui.weak(bytes(*size));
-                                ui.add(egui::Label::new(name.as_str()).truncate())
-                                    .on_hover_text(name);
-                            });
-                        }
-                    },
-                );
-        });
+        file_list(ui, "selected_files", files);
         ui.horizontal_wrapped(|ui| {
             if ui.add(primary("Create link")).clicked() {
                 self.session.create_offer();
             }
             if ui.button("Change files…").clicked() {
                 self.choose_files();
+            }
+            self.cancel_button(ui);
+        });
+    }
+
+    fn review_incoming(
+        &mut self,
+        ui: &mut Ui,
+        files: &[(String, u64)],
+        total: u64,
+        destination: &Path,
+    ) {
+        ui.heading("Review incoming files");
+        ui.label(format!(
+            "{} · {} total",
+            file_count(files.len()),
+            bytes(total)
+        ));
+        ui.label(format!("Save to {}", destination.display()));
+        file_list(ui, "incoming_files", files);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(primary("Accept and save")).clicked() {
+                self.session.accept_incoming();
             }
             self.cancel_button(ui);
         });
@@ -268,7 +271,11 @@ impl Desktop {
                 )),
             );
         } else {
-            ui.label("Preparing the transfer…");
+            ui.label(if self.draft == Draft::Receive {
+                "Preparing the transfer…"
+            } else {
+                "Waiting for the receiver to accept the files…"
+            });
         }
         self.cancel_button(ui);
     }
@@ -303,9 +310,14 @@ impl Desktop {
             State::Verifying { code } => {
                 ui.heading("Verify the connection");
                 verification_code(ui, &code);
-                ui.label("Compare the sequence with the sender over a trusted channel. The download starts when the sender approves.");
+                ui.label("Compare the sequence with the sender over a trusted channel. You can review the files after the sender approves.");
                 self.cancel_button(ui);
             }
+            State::ReviewIncoming {
+                files,
+                total_bytes,
+                destination,
+            } => self.review_incoming(ui, &files, total_bytes, &destination),
             State::Transferring { progress } => self.transferring(ui, progress.as_ref()),
             State::Cancelling => {
                 ui.heading("Cancelling…");
@@ -347,6 +359,30 @@ impl eframe::App for Desktop {
                 });
         });
     }
+}
+
+fn file_list(ui: &mut Ui, id: &str, files: &[(String, u64)]) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .max_height(156.0)
+            .auto_shrink([false, true])
+            .show_rows(
+                ui,
+                ui.text_style_height(&egui::TextStyle::Body),
+                files.len(),
+                |ui, rows| {
+                    for index in rows {
+                        let (name, size) = &files[index];
+                        ui.horizontal(|ui| {
+                            ui.weak(bytes(*size));
+                            ui.add(egui::Label::new(name.as_str()).truncate())
+                                .on_hover_text(name);
+                        });
+                    }
+                },
+            );
+    });
 }
 
 fn verification_code(ui: &mut Ui, code: &VerificationCode) {

@@ -249,30 +249,42 @@ pub(crate) fn receive(
     stream: &mut (impl Read + Write),
     destination: &Destination,
     cancelled: &AtomicBool,
+    review: impl FnOnce(&Manifest) -> io::Result<()>,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<String> {
-    let manifest = Manifest::read_from(stream).map_err(|err| {
-        let _ = Signal::Failed(Refusal::from_error(&err)).write_to(stream, 0);
-        io::Error::new(err.kind(), format!("No files saved. {err}"))
-    })?;
+    let manifest = Manifest::read_from(stream)
+        .and_then(|manifest| {
+            destination.ensure_space(manifest.total_size)?;
+            Ok(manifest)
+        })
+        .map_err(|err| {
+            let _ = Signal::Failed(Refusal::from_error(&err)).write_to(stream, 0);
+            io::Error::new(err.kind(), format!("No files saved. {err}"))
+        })?;
+    review(&manifest)?;
     let count = manifest.files.len();
     let mut buffer = vec![0; BUFFER_SIZE];
     let mut previous_bytes = 0;
     for (index, file) in manifest.files.iter().enumerate() {
         let state = Progress::for_file(file, &manifest, previous_bytes);
-        receive_file(
-            stream,
-            file,
-            destination,
-            cancelled,
-            &mut buffer,
-            state,
-            &mut progress,
-        )
-        .map_err(|err| {
-            let _ = Signal::Failed(Refusal::from_error(&err)).write_to(stream, file.id);
-            interrupted(index, count, &file.name, err)
-        })?;
+        Signal::Start
+            .expect(stream, file.id)
+            .and_then(|()| destination.ensure_space(manifest.total_size - previous_bytes))
+            .and_then(|()| {
+                receive_file(
+                    stream,
+                    file,
+                    destination,
+                    cancelled,
+                    &mut buffer,
+                    state,
+                    &mut progress,
+                )
+            })
+            .map_err(|err| {
+                let _ = Signal::Failed(Refusal::from_error(&err)).write_to(stream, file.id);
+                interrupted(index, count, &file.name, err)
+            })?;
         previous_bytes += file.size;
         if let Err(err) = Signal::Saved.write_to(stream, file.id) {
             let saved = index + 1;
@@ -299,11 +311,102 @@ fn receive_file(
     state: Progress,
     progress: &mut impl FnMut(Progress),
 ) -> io::Result<()> {
-    Signal::Start.expect(stream, file.id)?;
     let mut temporary = destination.stage()?;
     Signal::Ready.write_to(stream, file.id)?;
-    copy_bytes(stream, &mut temporary.file, buffer, state, progress)?;
+    copy_bytes(stream, &mut temporary, buffer, state, progress)?;
     Signal::End.expect(stream, file.id)?;
-    temporary.file.sync_all()?;
     temporary.publish(&file.name, cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct TestStream {
+        incoming: Cursor<Vec<u8>>,
+        outgoing: Vec<u8>,
+    }
+
+    impl Read for TestStream {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.incoming.read(bytes)
+        }
+    }
+
+    impl Write for TestStream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.outgoing.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn incoming_file() -> TestStream {
+        let mut incoming = Vec::new();
+        let file = FileInfo::new(0, "example.txt".into(), 3).unwrap();
+        Manifest::new(vec![file])
+            .unwrap()
+            .write_to(&mut incoming)
+            .unwrap();
+        Signal::Start.write_to(&mut incoming, 1).unwrap();
+        incoming.extend_from_slice(b"abc");
+        Signal::End.write_to(&mut incoming, 1).unwrap();
+        TestStream {
+            incoming: Cursor::new(incoming),
+            outgoing: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn saves_file_after_review() {
+        let folder = tempfile::tempdir().unwrap();
+        let destination = Destination::open(folder.path()).unwrap();
+        let mut stream = incoming_file();
+        receive(
+            &mut stream,
+            &destination,
+            &AtomicBool::new(false),
+            |manifest| {
+                assert_eq!(manifest.files[0].name, "example.txt");
+                assert_eq!(manifest.total_size, 3);
+                assert!(fs::read_dir(folder.path()).unwrap().next().is_none());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mut replies = stream.outgoing.as_slice();
+        Signal::Ready.expect(&mut replies, 1).unwrap();
+        Signal::Saved.expect(&mut replies, 1).unwrap();
+        assert_eq!(fs::read(folder.path().join("example.txt")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn cancelled_review_leaves_destination_empty() {
+        let folder = tempfile::tempdir().unwrap();
+        let destination = Destination::open(folder.path()).unwrap();
+        let mut stream = incoming_file();
+        let error = receive(
+            &mut stream,
+            &destination,
+            &AtomicBool::new(false),
+            |_| Err(io::ErrorKind::Interrupted.into()),
+            |_| panic!("a cancelled review cannot start a transfer"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(stream.outgoing.is_empty());
+        assert!(fs::read_dir(folder.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn checks_space_without_allocating_file_data() {
+        let folder = tempfile::tempdir().unwrap();
+        let destination = Destination::open(folder.path()).unwrap();
+        let error = destination.ensure_space(u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
 }

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,6 +7,9 @@ use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::protocol::MAX_NAME_BYTES;
+
+const SPACE_RESERVE_MIB: u64 = 64;
+const SPACE_RESERVE: u64 = SPACE_RESERVE_MIB * 1024 * 1024;
 
 /// The receiver binds this directory when accepting the invitation. All later
 /// writes resolve relative to the same directory, including collision retries.
@@ -16,6 +19,38 @@ impl Destination {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
         Ok(Self(dir))
+    }
+
+    pub(super) fn ensure_space(&self, bytes: u64) -> io::Result<()> {
+        let available = self.available_space().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("Could not check free space in the destination folder. {err}"),
+            )
+        })?;
+        if available
+            .checked_sub(SPACE_RESERVE)
+            .is_none_or(|space| bytes > space)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "Not enough space in the destination folder to keep {SPACE_RESERVE_MIB} MiB free."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn available_space(&self) -> io::Result<u64> {
+        let info = rustix::fs::fstatvfs(&self.0)?;
+        Ok(info.f_bavail.saturating_mul(info.f_frsize))
+    }
+
+    #[cfg(windows)]
+    fn available_space(&self) -> io::Result<u64> {
+        windows::available_space(&self.0)
     }
 
     pub(super) fn stage(&self) -> io::Result<StagedFile<'_>> {
@@ -102,14 +137,26 @@ impl Destination {
 
 pub(super) struct StagedFile<'a> {
     destination: &'a Destination,
-    pub(super) file: File,
+    file: File,
     #[cfg(unix)]
     name: Option<String>,
     published: bool,
 }
 
+impl Write for StagedFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.destination.ensure_space(bytes.len() as u64)?;
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 impl StagedFile<'_> {
     pub(super) fn publish(mut self, name: &str, cancelled: &AtomicBool) -> io::Result<()> {
+        self.file.sync_all()?;
         for number in 0..=10_000 {
             let target = if number == 0 {
                 name.to_owned()
