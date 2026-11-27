@@ -5,10 +5,17 @@ mod ui;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("local.zibens")
+        .with_inner_size([620.0, 460.0])
+        .with_min_inner_size([380.0, 320.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/zibens-256.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 460.0])
-            .with_min_inner_size([380.0, 320.0]),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
