@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 
-use super::bytes;
+use super::{ACCENT, bytes};
 
 const INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY: Duration = Duration::from_secs(60);
@@ -67,14 +67,25 @@ impl TransferStats {
         let current = self.samples.back().map(|s| rate(s.speed));
         let remaining = self.eta(size.saturating_sub(total)).map(clock);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(current.as_deref().unwrap_or("—"));
-            ui.label(format!("{} left", remaining.as_deref().unwrap_or("—")));
-            ui.weak(format!("Elapsed {}", clock((now - self.started).as_secs())));
-            if !self.samples.is_empty() {
-                ui.weak(format!("Peak {}", rate(self.peak)));
-            }
+            ui.strong(format!("Speed {}", current.as_deref().unwrap_or("—")));
+            ui.label(format!("ETA {}", remaining.as_deref().unwrap_or("—")));
         });
-        self.graph(ui);
+
+        egui::ScrollArea::vertical()
+            .id_salt("transfer_details")
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                ui.collapsing("Details", |ui| {
+                    let elapsed = clock((now - self.started).as_secs());
+                    let peak = self.samples.back().map(|_| rate(self.peak));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format!("Elapsed {elapsed}"));
+                        ui.weak(format!("Peak {}", peak.as_deref().unwrap_or("—")));
+                    });
+                    ui.small("Speed · last 60 seconds");
+                    self.graph(ui);
+                });
+            });
     }
 
     fn graph(&self, ui: &mut Ui) {
@@ -83,7 +94,7 @@ impl TransferStats {
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
         let plot = rect.shrink(4.0);
-        let color = ui.visuals().hyperlink_color;
+        let color = ACCENT;
         let scale = self.samples.iter().map(|s| s.speed).fold(1.0, f64::max);
         let point = |s: &Sample| {
             let age = (self.last - s.at).as_secs_f32() / HISTORY.as_secs_f32();
