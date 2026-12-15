@@ -59,9 +59,6 @@ impl Invitation {
             return Err(invalid());
         }
         let body = input.trim().strip_prefix(PREFIX).ok_or_else(invalid)?;
-        if let Some(legacy) = body.strip_prefix("1:") {
-            return Self::parse_v1(legacy);
-        }
 
         let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| invalid())?;
         let mut data = bytes.as_slice();
@@ -92,42 +89,11 @@ impl Invitation {
             secret,
         })
     }
-
-    fn parse_v1(body: &str) -> io::Result<Self> {
-        let mut fields = body.splitn(3, '.');
-        let fingerprint = credential(fields.next())?;
-        let secret = credential(fields.next())?;
-        let mut endpoints = Vec::new();
-        for candidate in fields.next().ok_or_else(invalid)?.split(',') {
-            if endpoints.len() == MAX_ENDPOINTS {
-                return Err(invalid());
-            }
-            endpoints.push(candidate.parse().map_err(|_| invalid())?);
-        }
-        validate(&endpoints)?;
-        Ok(Self {
-            endpoints,
-            fingerprint,
-            secret,
-        })
-    }
 }
 
 fn take<const N: usize>(data: &mut &[u8]) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     data.read_exact(&mut bytes).map_err(|_| invalid())?;
-    Ok(bytes)
-}
-
-fn credential(text: Option<&str>) -> io::Result<[u8; 32]> {
-    let mut bytes = [0; 32];
-    let encoded = text.filter(|s| s.len() == 43).ok_or_else(invalid)?;
-    let len = URL_SAFE_NO_PAD
-        .decode_slice(encoded, &mut bytes)
-        .map_err(|_| invalid())?;
-    if len != bytes.len() {
-        return Err(invalid());
-    }
     Ok(bytes)
 }
 
