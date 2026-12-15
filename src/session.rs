@@ -128,8 +128,8 @@ impl Session {
                     total_bytes: selection.total_bytes(),
                 })?;
                 match commands.recv() {
-                    Ok(Command::Create(network, upnp)) => {
-                        return offer::send(job, commands, selection, network, upnp);
+                    Ok(Command::Create(network, port_mapping)) => {
+                        return offer::send(job, commands, selection, network, port_mapping);
                     }
                     Ok(Command::Select(next)) => paths = next,
                     _ => return Err(cancelled()),
@@ -139,13 +139,13 @@ impl Session {
     }
 
     pub fn create_offer(&mut self) {
-        self.create_offer_on(Network::Automatic, false);
+        self.create_offer_on(Network::Automatic, true);
     }
 
-    pub fn create_offer_on(&mut self, network: Network, upnp: bool) {
+    pub fn create_offer_on(&mut self, network: Network, port_mapping: bool) {
         let mut inner = self.job.inner();
         if matches!(inner.state, State::Ready { .. })
-            && self.command(Command::Create(network, upnp))
+            && self.command(Command::Create(network, port_mapping))
         {
             inner.state = State::Opening;
         }

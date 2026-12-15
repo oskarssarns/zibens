@@ -36,6 +36,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 same-file = "1"
 subtle = "2.6"
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+default-net = "0.22"
+
 [build-dependencies]
 embed-resource = "3"
 

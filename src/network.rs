@@ -1,3 +1,4 @@
+mod mapping;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,18 +42,36 @@ fn route_to(target: IpAddr) -> io::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+const IPV6_TARGET: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+
 fn automatic(route: impl Fn(IpAddr) -> io::Result<IpAddr>) -> io::Result<IpAddr> {
     // Never combine a VPN's IPv4 address with another adapter's public IPv6.
     let v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-    let v6 = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+
     let ip = match route(v4) {
-        Err(e) if matches!(e.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable) => route(v6)?,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            route(IPV6_TARGET)?
+        }
         result => result?,
     };
     if !usable(ip) {
         return Err(io::Error::other("Choose a network in Advanced"));
     }
     Ok(ip)
+}
+
+fn companion_allowed(primary: &Interface, ip: IpAddr, interfaces: &[Interface]) -> bool {
+    let mut matching = interfaces.iter().filter(|i| i.ip() == ip);
+    matches!(ip, IpAddr::V6(v) if public_v6(v))
+        && matching
+            .next()
+            .is_some_and(|i| i.name == primary.name && i.index == primary.index)
+        && matching.next().is_none()
 }
 
 fn selected(name: &str, ip: IpAddr) -> io::Result<Interface> {
@@ -64,7 +83,9 @@ fn selected(name: &str, ip: IpAddr) -> io::Result<Interface> {
     {
         return Ok(i);
     }
-    Err(io::Error::other("Selected network unavailable or ambiguous"))
+    Err(io::Error::other(
+        "Selected network unavailable or ambiguous",
+    ))
 }
 
 pub(crate) struct Listener {
@@ -79,9 +100,10 @@ impl Listener {
     pub(crate) fn bind(
         cancelled: &AtomicBool,
         network: Network,
-        upnp: bool,
+        port_mapping: bool,
     ) -> io::Result<Self> {
         let local_only = matches!(&network, Network::Local(..));
+        let auto = network == Network::Automatic;
         let mut mapping = None;
         let mut pinned = None;
         let ip = match network {
@@ -96,7 +118,7 @@ impl Listener {
             }
             Network::Specific(name, ip) => {
                 let interface = selected(&name, ip)?;
-                if upnp && matches!(ip, IpAddr::V4(v4) if v4.is_private()) {
+                if port_mapping && matches!(ip, IpAddr::V4(v4) if v4.is_private()) {
                     mapping = Some(interface);
                 }
                 pinned = Some((name, ip));
@@ -106,16 +128,37 @@ impl Listener {
         let socket = TcpListener::bind((ip, 0))?;
         socket.set_nonblocking(true)?;
         let address = socket.local_addr()?;
-        let lease = mapping.and_then(|i| start_mapping(address.port(), vec![i], cancelled));
+        let mut sockets = vec![socket];
+        let mut endpoints = vec![address];
+        if auto
+            && ip.is_ipv4()
+            && let Ok(interfaces) = get_if_addrs()
+        {
+            let mut candidates = interfaces.iter().filter(|i| i.ip() == ip);
+            if let (Some(primary), None) = (candidates.next(), candidates.next()) {
+                if port_mapping && matches!(ip, IpAddr::V4(v) if v.is_private()) {
+                    mapping = Some(primary.clone());
+                }
+                if let Ok(v6) = route_to(IPV6_TARGET)
+                    && companion_allowed(primary, v6, &interfaces)
+                    && let Ok(extra) = TcpListener::bind((v6, 0))
+                    && extra.set_nonblocking(true).is_ok()
+                    && let Ok(endpoint) = extra.local_addr()
+                {
+                    endpoints.push(endpoint);
+                    sockets.push(extra);
+                }
+            }
+        }
+        let lease = mapping.and_then(|i| start_mapping(address.port(), i, cancelled));
         if cancelled.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut endpoints = vec![address];
         if let Some(mapping) = &lease {
             endpoints.push(mapping.external);
         }
         Ok(Self {
-            sockets: vec![socket],
+            sockets,
             endpoints,
             local_only,
             pinned,
@@ -207,7 +250,7 @@ pub(crate) fn dial<T>(
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotConnected,
-            "These networks couldn’t establish a verified direct connection. Check that the invitation is still open.",
+            "No verified direct connection. Check the link is still open. If a firewall or carrier NAT blocks incoming connections, try a shared VPN.",
         ))
     }
 }
@@ -273,11 +316,12 @@ fn reachable_route(ip: IpAddr, routed: bool) -> bool {
     if !usable(source) || is_public(source) {
         return false;
     }
-    routed || get_if_addrs().is_ok_and(|interfaces| {
-        interfaces.iter().any(|i| {
-            i.ip() == source && on_local_subnet(ip, std::slice::from_ref(i))
+    routed
+        || get_if_addrs().is_ok_and(|interfaces| {
+            interfaces
+                .iter()
+                .any(|i| i.ip() == source && on_local_subnet(ip, std::slice::from_ref(i)))
         })
-    })
 }
 
 fn on_local_subnet(ip: IpAddr, interfaces: &[Interface]) -> bool {
@@ -318,11 +362,7 @@ impl Drop for GatewayLease {
     }
 }
 
-fn start_mapping(
-    port: u16,
-    interfaces: Vec<Interface>,
-    cancelled: &AtomicBool,
-) -> Option<GatewayLease> {
+fn start_mapping(port: u16, interface: Interface, cancelled: &AtomicBool) -> Option<GatewayLease> {
     if cancelled.load(Ordering::Acquire)
         || MAPPING_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -336,7 +376,7 @@ fn start_mapping(
     let worker = thread::Builder::new()
         .name("zibens-gateway".into())
         .spawn(move || {
-            mapping_worker(port, &interfaces, ready, stopped);
+            mapping_worker(port, &interface, ready, stopped);
             MAPPING_IN_PROGRESS.store(false, Ordering::Release);
             let _ = done.send(());
         });
@@ -344,7 +384,7 @@ fn start_mapping(
         MAPPING_IN_PROGRESS.store(false, Ordering::Release);
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !cancelled.load(Ordering::Acquire) {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         match result.recv_timeout(remaining.min(Duration::from_millis(100))) {
@@ -366,14 +406,19 @@ fn start_mapping(
 
 fn mapping_worker(
     port: u16,
-    interfaces: &[Interface],
+    interface: &Interface,
     ready: mpsc::SyncSender<SocketAddr>,
     stopped: mpsc::Receiver<()>,
 ) {
     const LEASE_SECONDS: u32 = 600;
     const DESCRIPTION: &str = "Zibens file transfer";
+    if mapping::serve(interface, port, &ready, &stopped)
+        || stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
+    {
+        return;
+    }
     let mut options = SearchOptions::default();
-    let source = interfaces.first().expect("selected mapping interface").ip();
+    let source = interface.ip();
     options.bind_addr = SocketAddr::new(source, 0);
     options.gateway_ip_version = GatewayIpVersion::V4;
     options.timeout = Some(Duration::from_secs(2));
@@ -382,7 +427,7 @@ fn mapping_worker(
         return;
     };
     if stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
-        || !on_local_subnet(gateway.addr.ip(), interfaces)
+        || !on_local_subnet(gateway.addr.ip(), std::slice::from_ref(interface))
     {
         return;
     }
@@ -430,5 +475,48 @@ fn mapping_worker(
     }
     if Instant::now() < expires && route_to(gateway.addr.ip()).ok() == Some(source) {
         let _ = gateway.remove_port(TCP, external_port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invite::Invitation;
+
+    #[test]
+    fn public_ipv6_must_belong_to_the_same_unambiguous_adapter() {
+        let v6 = Interface {
+            name: "eth".into(),
+            index: Some(1),
+            oper_status: if_addrs::IfOperStatus::Up,
+            #[cfg(windows)]
+            adapter_name: "adapter".into(),
+            addr: IfAddr::V6(if_addrs::Ifv6Addr {
+                ip: "2606:4700::1".parse().unwrap(),
+                prefixlen: 64,
+                netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                broadcast: None,
+            }),
+        };
+        let mut primary = v6.clone();
+        let candidates = std::slice::from_ref(&v6);
+        assert!(companion_allowed(&primary, v6.ip(), candidates));
+        assert!(!companion_allowed(
+            &primary,
+            v6.ip(),
+            &[v6.clone(), v6.clone()]
+        ));
+        primary.name = "vpn".into();
+        assert!(!companion_allowed(&primary, v6.ip(), candidates));
+    }
+
+    #[test]
+    fn invitation_preserves_lan_ipv6_and_mapped_tcp_addresses_in_order() {
+        let endpoints = ["192.168.0.106:4321", "[2606:4700::1]:4322", "8.8.8.8:5000"]
+            .map(|s| s.parse().unwrap());
+        let link = Invitation::new(endpoints.to_vec(), [7; 32])
+            .unwrap()
+            .encode();
+        assert_eq!(Invitation::parse(&link).unwrap().endpoints, endpoints);
     }
 }

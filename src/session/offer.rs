@@ -215,10 +215,10 @@ pub(super) fn send(
     commands: Receiver<Command>,
     mut selection: Selection,
     network: crate::network::Network,
-    upnp: bool,
+    port_mapping: bool,
 ) -> io::Result<String> {
     job.publish(State::Opening)?;
-    let mut listener = Listener::bind(&job.cancelled, network, upnp)?;
+    let mut listener = Listener::bind(&job.cancelled, network, port_mapping)?;
     let offer = Offer::new(&listener)?;
     offer.show(job, None)?;
     let mut receiver = offer.await_receiver(job, &listener, commands)?;

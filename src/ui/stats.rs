@@ -115,7 +115,7 @@ impl TransferStats {
             return;
         };
         let points = self.samples.iter().map(point).collect();
-        painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, color)));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(2.0_f32, color)));
         painter.circle_filled(point(latest), 3.0, color);
 
         if let Some(pos) = response.hover_pos()
