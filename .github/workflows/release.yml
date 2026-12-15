@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.windows_linux_only && '["windows-2025","ubuntu-22.04"]' || '["windows-2025","ubuntu-22.04","macos-15"]') }}
+        os: ${{ fromJSON(inputs.windows_linux_only && '["windows-2025","ubuntu-22.04"]' || '["windows-2025","ubuntu-22.04","macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -72,12 +72,17 @@ jobs:
       - name: Package universal macOS app
         if: runner.os == 'macOS'
         run: |
-          rustup target add x86_64-apple-darwin
-          cargo build --locked --release --bin zibens --target x86_64-apple-darwin
+          case "$(uname -m)" in
+            x86_64) other=aarch64-apple-darwin ;;
+            arm64) other=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          rustup target add "$other"
+          cargo build --locked --release --bin zibens --target "$other"
           app=Zibens.app/Contents
           mkdir -p "$app/MacOS" "$app/Resources"
           cp assets/icons/zibens.icns "$app/Resources/"
-          lipo -create target/release/zibens target/x86_64-apple-darwin/release/zibens -output "$app/MacOS/zibens"
+          lipo -create target/release/zibens "target/$other/release/zibens" -output "$app/MacOS/zibens"
           lipo "$app/MacOS/zibens" -verify_arch arm64 x86_64
           python3 - <<'PY'
           import os, plistlib

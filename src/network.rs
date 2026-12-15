@@ -209,6 +209,72 @@ impl Listener {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Skipped,
+    Connect(io::ErrorKind),
+    Verify(io::ErrorKind),
+}
+
+impl Attempt {
+    fn description(self) -> &'static str {
+        use io::ErrorKind::*;
+        match self {
+            Self::Skipped => "no available route with the current settings",
+            Self::Connect(TimedOut | WouldBlock) => "connection timed out",
+            Self::Connect(ConnectionRefused) => "connection refused",
+            Self::Connect(NetworkUnreachable | HostUnreachable | AddrNotAvailable) => {
+                "address unreachable"
+            }
+            Self::Connect(PermissionDenied) => "connection blocked on this device",
+            Self::Connect(ConnectionReset | ConnectionAborted) => "connection closed",
+            Self::Connect(_) => "could not connect",
+            Self::Verify(TimedOut | WouldBlock) => "verification timed out",
+            Self::Verify(_) => "could not verify the sender",
+        }
+    }
+}
+
+fn connection_error(attempts: &[(IpAddr, Attempt)], private_only: bool) -> io::Error {
+    let mut details = Vec::new();
+    for &(ip, attempt) in attempts {
+        let scope = if is_public(ip) { "Public" } else { "Private" };
+        let version = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
+        let line = format!("{scope} {version} — {}", attempt.description());
+        if !details.contains(&line) {
+            details.push(line);
+        }
+    }
+    use io::ErrorKind::*;
+    let has = |kind| attempts.iter().any(|(_, a)| *a == Attempt::Connect(kind));
+    let advice = if attempts
+        .iter()
+        .any(|(_, a)| matches!(a, Attempt::Verify(_)))
+    {
+        "A device answered, but Zibens couldn’t verify the sender. Ask the sender for a new link through a trusted channel."
+    } else if has(PermissionDenied) {
+        "This device blocked a connection attempt. Check that Zibens can make outgoing connections."
+    } else if private_only {
+        "This link works only on a private network. Check that you and the sender are on the same local network or shared VPN."
+    } else if has(ConnectionRefused) {
+        "The connection was refused. Ask the sender to check that the link is still open and send a fresh one if needed."
+    } else if attempts.iter().all(|(_, a)| {
+        matches!(
+            a,
+            Attempt::Skipped
+                | Attempt::Connect(NetworkUnreachable | HostUnreachable | AddrNotAvailable)
+        )
+    }) {
+        "No reachable address in this link. Check your internet or VPN connection and try again."
+    } else {
+        "Couldn’t reach the sender. Ask them to keep the sharing window open and check that their firewall allows incoming connections to Zibens."
+    };
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        format!("{advice}\n\n{}", details.join("\n")),
+    )
+}
+
 pub(crate) fn dial<T>(
     endpoints: &[SocketAddr],
     cancelled: &AtomicBool,
@@ -216,30 +282,30 @@ pub(crate) fn dial<T>(
     mut authenticate: impl FnMut(TcpStream) -> io::Result<T>,
 ) -> io::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(24);
+    let mut attempts = Vec::new();
     for endpoint in endpoints.iter().take(MAX_ENDPOINTS) {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Connection cancelled",
-            ));
-        }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if cancelled.load(Ordering::Acquire) || remaining.is_zero() {
             break;
         }
-        if !valid_endpoint(*endpoint) || !reachable_route(endpoint.ip(), routed) {
+        let ip = endpoint.ip();
+        if !valid_endpoint(*endpoint) || !reachable_route(ip, routed) {
+            attempts.push((ip, Attempt::Skipped));
             continue;
         }
-        let Ok(socket) =
-            TcpStream::connect_timeout(endpoint, remaining.min(Duration::from_secs(3)))
-        else {
-            continue;
-        };
+        let socket =
+            match TcpStream::connect_timeout(endpoint, remaining.min(Duration::from_secs(3))) {
+                Ok(socket) => socket,
+                Err(error) => {
+                    attempts.push((ip, Attempt::Connect(error.kind())));
+                    continue;
+                }
+            };
         socket.set_nodelay(true)?;
-        // Different LANs can use the same private addresses. Only a peer that
-        // authenticates the invitation ends the search.
-        if let Ok(peer) = authenticate(socket) {
-            return Ok(peer);
+        // A private address may belong to a different device on this LAN.
+        match authenticate(socket) {
+            Ok(peer) => return Ok(peer),
+            Err(error) => attempts.push((ip, Attempt::Verify(error.kind()))),
         }
     }
     if cancelled.load(Ordering::Acquire) {
@@ -248,9 +314,9 @@ pub(crate) fn dial<T>(
             "Connection cancelled",
         ))
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "No verified direct connection. Check the link is still open. If a firewall or carrier NAT blocks incoming connections, try a shared VPN.",
+        Err(connection_error(
+            &attempts,
+            endpoints.iter().all(|e| !is_public(e.ip())),
         ))
     }
 }
@@ -483,6 +549,40 @@ fn mapping_worker(
 mod tests {
     use super::*;
     use crate::invite::Invitation;
+
+    #[test]
+    fn connection_report_distinguishes_private_only_and_mixed_links() {
+        let local = IpAddr::from([192, 168, 0, 104]);
+        let public = IpAddr::from([8, 8, 8, 8]);
+        let skipped = (local, Attempt::Skipped);
+        let private = connection_error(&[skipped], true).to_string();
+        assert!(private.contains("shared VPN"));
+        assert!(!private.contains("firewall"));
+
+        let timeout = (public, Attempt::Connect(io::ErrorKind::TimedOut));
+        let mixed = connection_error(&[skipped, timeout, timeout], false).to_string();
+        assert!(mixed.contains("Private IPv4"));
+        assert_eq!(
+            mixed.matches("Public IPv4 — connection timed out").count(),
+            1
+        );
+        assert!(!mixed.contains("192.168") && !mixed.contains("8.8.8.8"));
+    }
+
+    #[test]
+    fn verification_failure_is_reported_even_if_another_address_refuses() {
+        let ip = IpAddr::from([8, 8, 8, 8]);
+        let refused = (ip, Attempt::Connect(io::ErrorKind::ConnectionRefused));
+        assert!(
+            connection_error(&[refused], false)
+                .to_string()
+                .contains("still open")
+        );
+        let failed = (ip, Attempt::Verify(io::ErrorKind::InvalidData));
+        let message = connection_error(&[failed, refused], false).to_string();
+        assert!(message.contains("trusted channel"));
+        assert!(message.contains("connection refused"));
+    }
 
     #[test]
     fn only_selected_gateway_can_answer_either_search() {
