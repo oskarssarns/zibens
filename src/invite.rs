@@ -64,7 +64,13 @@ impl Invitation {
         let mut data = bytes.as_slice();
         let [version, count] = take(&mut data)?;
         let count = usize::from(count);
-        if version != VERSION || !(1..=MAX_ENDPOINTS).contains(&count) {
+        if version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This link uses a different invitation format. Update Zibens on both devices and create a new link.",
+            ));
+        }
+        if !(1..=MAX_ENDPOINTS).contains(&count) {
             return Err(invalid());
         }
         let fingerprint = take(&mut data)?;
@@ -110,5 +116,26 @@ fn validate(endpoints: &[SocketAddr]) -> io::Result<()> {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "Malformed Zibens invitation")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "This link is incomplete or invalid. Copy the entire link from Zibens, including the zibens: prefix.",
+    )
+}
+
+#[test]
+fn invalid_and_incompatible_links_give_distinct_recovery_steps() {
+    let bad_link = "zibens:invalid!";
+    let error = Invitation::parse(bad_link).err().unwrap().to_string();
+    assert!(error.contains("Copy the entire link"));
+    assert!(!error.contains(bad_link));
+
+    let invitation = Invitation::new(vec!["192.168.0.1:1234".parse().unwrap()], [1; 32]).unwrap();
+    let mut bytes = URL_SAFE_NO_PAD
+        .decode(invitation.encode().strip_prefix(PREFIX).unwrap())
+        .unwrap();
+    bytes[0] = VERSION + 1;
+    let other = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+    let error = Invitation::parse(&other).err().unwrap().to_string();
+    assert!(error.contains("Update Zibens"));
+    assert!(!error.contains(&other));
 }

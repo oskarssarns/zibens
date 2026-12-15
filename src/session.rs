@@ -352,7 +352,12 @@ fn receive(
 ) -> io::Result<String> {
     let invitation = Invitation::parse(&link)?;
     drop(link);
-    let destination = transfer::Destination::open(&path)?;
+    let destination = transfer::Destination::open(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "Couldn’t open the destination folder. Choose a folder you can access and try again.",
+        )
+    })?;
     let (mut stream, code, _guard) =
         network::dial(&invitation.endpoints, &job.cancelled, routed, |socket| {
             let guard = job.track(&socket)?;
@@ -361,9 +366,24 @@ fn receive(
         })?;
     drop(invitation);
     job.publish(State::Verifying { code })?;
+    let approval_error = |error: io::Error| {
+        if job.cancelled.load(Ordering::Acquire) {
+            return cancelled();
+        }
+        let message = match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                "Sender approval timed out. Ask for a new link and compare the symbols again."
+            }
+            _ => {
+                "The connection closed before approval was confirmed. Ask the sender for a new link."
+            }
+        };
+        io::Error::new(error.kind(), message)
+    };
     let reply = security::exchange_until(&mut stream, Instant::now() + OFFER_LIFETIME, |io| {
         read_byte(io)
-    })?;
+    })
+    .map_err(approval_error)?;
     match reply {
         DECLINED => return Err(io::Error::other("The sender declined this connection.")),
         CONFIRM => {}
@@ -376,7 +396,8 @@ fn receive(
         io.write_all(&challenge)?;
         io.flush()?;
         read_byte(io)
-    })?;
+    })
+    .map_err(approval_error)?;
     if decision != APPROVED {
         return Err(io::Error::other(
             "The sender did not approve this connection.",

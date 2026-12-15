@@ -289,11 +289,11 @@ impl Desktop {
             ui.label(format!("Expires in {}m {:02}s", seconds / 60, seconds % 60));
         });
         if local_only {
-            ui.label("No public address found. Use the same LAN or a shared VPN.");
+            ui.label("This link has only private addresses. The receiver needs access to your local network or a shared VPN.");
         }
         ui.separator();
         if remaining.is_zero() {
-            ui.label("Invitation expired.");
+            ui.label("This link has expired. Create a new link to try again.");
         } else if let Some(peer) = peer {
             self.request(ui, peer);
         } else if self.displayed_peer.is_some() {
@@ -441,7 +441,8 @@ impl Desktop {
                     "Session ended"
                 });
                 ui.label(message);
-                if self.draft == Draft::Receive
+                if success
+                    && self.draft == Draft::Receive
                     && let Some(folder) = &self.destination
                 {
                     ui.label(format!("Destination folder: {}", folder.display()));
