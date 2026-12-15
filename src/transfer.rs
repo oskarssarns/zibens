@@ -403,6 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_download_preserves_existing_file_and_cleans_up_staging() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("example.txt");
+        fs::write(&path, b"original").unwrap();
+        let destination = Destination::open(folder.path()).unwrap();
+        let mut stream = incoming_file();
+        stream.incoming.get_mut().pop();
+        let result = receive(
+            &mut stream,
+            &destination,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn checks_space_without_allocating_file_data() {
         let folder = tempfile::tempdir().unwrap();
         let destination = Destination::open(folder.path()).unwrap();

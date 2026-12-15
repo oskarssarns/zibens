@@ -25,9 +25,9 @@ pub fn path_and_query(url: &Url) -> String {
     path
 }
 
-pub fn validate_location(addr: SocketAddr, from: SocketAddr, allowed: &[IpAddr]) -> Result<(), SearchError> {
+pub fn validate_location(addr: SocketAddr, from: SocketAddr) -> Result<(), SearchError> {
     let ip = addr.ip();
-    if addr.port() == 0 || !trusted_ip(ip, from.ip(), allowed) {
+    if addr.port() == 0 || !trusted_ip(ip, from.ip()) {
         return Err(SearchError::InvalidResponse);
     }
     Ok(())
@@ -37,7 +37,6 @@ pub fn resolve_device_urls(
     urls: &mut DeviceUrls,
     descriptor_addr: SocketAddr,
     descriptor_path: &str,
-    allowed: &[IpAddr],
 ) -> Result<(), SearchError> {
     let descriptor = descriptor_url(descriptor_addr, descriptor_path)?;
     let base = match urls.url_base.as_deref() {
@@ -46,8 +45,8 @@ pub fn resolve_device_urls(
     };
 
     urls.wan = urls.wan.take().and_then(|mut wan| {
-        wan.control_schema_url = resolve_reference(&base, &wan.control_schema_url, descriptor_addr, allowed).ok()?;
-        wan.control_url = resolve_reference(&base, &wan.control_url, descriptor_addr, allowed).ok()?;
+        wan.control_schema_url = resolve_reference(&base, &wan.control_schema_url, descriptor_addr).ok()?;
+        wan.control_url = resolve_reference(&base, &wan.control_url, descriptor_addr).ok()?;
         Some(wan)
     });
     #[cfg(feature = "ipv6")]
@@ -55,7 +54,7 @@ pub fn resolve_device_urls(
         urls.ipv6_firewall_control_url = urls
             .ipv6_firewall_control_url
             .take()
-            .and_then(|firewall| resolve_reference(&base, &firewall, descriptor_addr, allowed).ok());
+            .and_then(|firewall| resolve_reference(&base, &firewall, descriptor_addr).ok());
     }
     Ok(())
 }
@@ -66,15 +65,12 @@ pub fn target(addr: SocketAddr, reference: &str) -> Result<Endpoint, SearchError
     endpoint_from_url(&url, addr)
 }
 
-fn resolve_reference(base: &Url, reference: &str, addr: SocketAddr, allowed: &[IpAddr]) -> Result<String, SearchError> {
+fn resolve_reference(base: &Url, reference: &str, addr: SocketAddr) -> Result<String, SearchError> {
     if reference.is_empty() {
         return Err(SearchError::InvalidResponse);
     }
     let url = base.join(reference).map_err(|_| SearchError::InvalidResponse)?;
     let endpoint = endpoint_from_url(&url, addr)?;
-    if !trusted_ip(endpoint.addr.ip(), addr.ip(), allowed) {
-        return Err(SearchError::InvalidResponse);
-    }
     if endpoint.addr == addr {
         Ok(endpoint.path_and_query)
     } else {
@@ -96,6 +92,10 @@ fn endpoint_from_url(url: &Url, addr: SocketAddr) -> Result<Endpoint, SearchErro
         Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
         _ => return Err(SearchError::InvalidResponse),
     };
+    // A path beginning with // can replace the host when joined a second time.
+    if !trusted_ip(ip, addr.ip()) {
+        return Err(SearchError::InvalidResponse);
+    }
     let port = url.port_or_known_default().ok_or(SearchError::InvalidResponse)?;
     if port == 0 {
         return Err(SearchError::InvalidResponse);
@@ -114,9 +114,21 @@ fn endpoint_from_url(url: &Url, addr: SocketAddr) -> Result<Endpoint, SearchErro
     })
 }
 
-fn trusted_ip(ip: IpAddr, expected: IpAddr, allowed: &[IpAddr]) -> bool {
-    if allowed.contains(&ip) {
-        return true;
-    }
+fn trusted_ip(ip: IpAddr, expected: IpAddr) -> bool {
     ip == expected && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_request_stays_on_gateway_after_join() {
+        let gateway = "192.168.1.1:1900".parse().unwrap();
+        assert_eq!(target(gateway, "/igd.xml").unwrap().addr, gateway);
+        assert!(target(gateway, "http://192.168.1.1:1234/control").is_ok());
+        for path in ["//192.168.1.2/other", "http://10.0.0.1/control", "//127.0.0.1/"] {
+            assert!(target(gateway, path).is_err());
+        }
+    }
 }

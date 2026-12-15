@@ -39,7 +39,6 @@ pub fn is_link_local(addr: &Ipv6Addr) -> bool {
 
 /// Send an HTTP request to a scoped gateway and return its response body.
 /// The timeout covers the full request and response.
-#[cfg(feature = "io_sync")]
 pub fn raw_http_request(
     addr: SocketAddr,
     method: &str,
@@ -163,7 +162,6 @@ pub fn raw_http_request(
     }
 }
 
-#[cfg(feature = "io_sync")]
 fn remaining(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     if left.is_zero() {
@@ -176,7 +174,6 @@ fn remaining(deadline: std::time::Instant) -> std::io::Result<std::time::Duratio
     }
 }
 
-#[cfg(feature = "io_sync")]
 fn read_more(
     stream: &mut std::net::TcpStream,
     raw: &mut Vec<u8>,
@@ -190,7 +187,6 @@ fn read_more(
     Ok(count)
 }
 
-#[cfg(feature = "io_sync")]
 fn body_too_large() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -198,19 +194,16 @@ fn body_too_large() -> std::io::Error {
     )
 }
 
-#[cfg(feature = "io_sync")]
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-#[cfg(feature = "io_sync")]
 enum ResponseFraming {
     Length(usize),
     Chunked,
     Close,
 }
 
-#[cfg(feature = "io_sync")]
 fn response_framing(headers: &[u8]) -> std::io::Result<ResponseFraming> {
     use std::io::{Error, ErrorKind};
 
@@ -249,14 +242,12 @@ fn response_framing(headers: &[u8]) -> std::io::Result<ResponseFraming> {
     }
 }
 
-#[cfg(feature = "io_sync")]
 #[derive(Default)]
 struct ChunkScanner {
     offset: usize,
     state: ChunkState,
 }
 
-#[cfg(feature = "io_sync")]
 #[derive(Default)]
 enum ChunkState {
     #[default]
@@ -266,7 +257,6 @@ enum ChunkState {
     Trailer,
 }
 
-#[cfg(feature = "io_sync")]
 impl ChunkScanner {
     fn advance(&mut self, body: &[u8]) -> std::io::Result<Option<usize>> {
         use std::io::{Error, ErrorKind};
@@ -325,7 +315,6 @@ impl ChunkScanner {
     }
 }
 
-#[cfg(feature = "io_sync")]
 fn dechunk(mut body: &[u8]) -> std::io::Result<Vec<u8>> {
     let err = || std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed chunked response");
     let mut out = Vec::new();
@@ -348,7 +337,7 @@ fn dechunk(mut body: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-#[cfg(all(test, feature = "io_sync"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

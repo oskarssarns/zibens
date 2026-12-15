@@ -28,7 +28,7 @@ pub fn addresses() -> io::Result<Vec<(String, IpAddr)>> {
 }
 
 fn usable(ip: IpAddr) -> bool {
-    !ip.is_loopback() && valid_endpoint(SocketAddr::new(ip, 1))
+    valid_endpoint(SocketAddr::new(ip, 1))
 }
 
 fn route_to(target: IpAddr) -> io::Result<IpAddr> {
@@ -265,10 +265,8 @@ pub(crate) fn valid_endpoint(endpoint: SocketAddr) -> bool {
         return false;
     }
     match endpoint.ip() {
-        IpAddr::V4(ip) => {
-            ip == Ipv4Addr::LOCALHOST || ip.is_private() || shared_v4(ip) || public_v4(ip)
-        }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || public_v6(ip),
+        IpAddr::V4(ip) => ip.is_private() || shared_v4(ip) || public_v4(ip),
+        IpAddr::V6(ip) => ip.is_unique_local() || public_v6(ip),
     }
 }
 
@@ -307,7 +305,7 @@ fn public_v6(ip: Ipv6Addr) -> bool {
 }
 
 fn reachable_route(ip: IpAddr, routed: bool) -> bool {
-    if is_public(ip) || ip.is_loopback() {
+    if is_public(ip) {
         return true;
     }
     let Ok(source) = route_to(ip) else {
@@ -404,8 +402,9 @@ fn start_mapping(port: u16, interface: Interface, cancelled: &AtomicBool) -> Opt
     None
 }
 
-fn upnp_options(source: IpAddr, direct: Option<SocketAddr>) -> SearchOptions {
+fn upnp_options(source: IpAddr, router: IpAddr, direct: Option<SocketAddr>) -> SearchOptions {
     let mut options = SearchOptions::default();
+    options.expected_gateway = Some(router);
     options.bind_addr = SocketAddr::new(source, 0);
     options.gateway_ip_version = GatewayIpVersion::V4;
     options.timeout = Some(Duration::from_millis(1500));
@@ -416,58 +415,40 @@ fn upnp_options(source: IpAddr, direct: Option<SocketAddr>) -> SearchOptions {
     options
 }
 
-fn discover_upnp(interface: &Interface, stopped: &mpsc::Receiver<()>) -> Option<igd_next::Gateway> {
-    let source = interface.ip();
-    if let Ok(gateway) = search_gateway(upnp_options(source, None)) {
-        return Some(gateway);
-    }
-    if stopped.try_recv() != Err(mpsc::TryRecvError::Empty) {
-        return None;
-    }
-    let router = mapping::gateway(interface)?;
-    let address = SocketAddr::new(router, 1900);
-    search_gateway(upnp_options(source, Some(address))).ok()
-}
-
 fn mapping_worker(
     port: u16,
     interface: &Interface,
     ready: mpsc::SyncSender<SocketAddr>,
     stopped: mpsc::Receiver<()>,
 ) {
-    const LEASE_SECONDS: u32 = 600;
+    use mapping::LIFETIME as LEASE_SECONDS;
     const DESCRIPTION: &str = "Zibens file transfer";
-    if mapping::serve(interface, port, &ready, &stopped)
-        || stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
-    {
-        return;
-    }
     let source = interface.ip();
-    let Some(gateway) = discover_upnp(interface, &stopped) else {
+    let Some(router) = mapping::gateway(interface) else {
         return;
     };
-    if stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
-        || !on_local_subnet(gateway.addr.ip(), std::slice::from_ref(interface))
-    {
+    let active = || {
+        stopped.try_recv() == Err(mpsc::TryRecvError::Empty)
+            && route_to(router).ok() == Some(source)
+    };
+    if !active() || mapping::serve(source, router, port, &ready, &stopped) {
         return;
     }
-    let Ok(route) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+    let Some(gateway) = [None, Some(SocketAddr::new(router, 1900))]
+        .into_iter()
+        .take_while(|_| active())
+        .find_map(|destination| search_gateway(upnp_options(source, router, destination)).ok())
+    else {
         return;
     };
-    if route.connect(gateway.addr).is_err() {
-        return;
-    }
-    let Ok(route) = route.local_addr() else {
-        return;
-    };
-    if route.ip() != source {
+    if gateway.addr.ip() != router || !active() {
         return;
     }
     let local = SocketAddr::new(source, port);
     let Ok(external_ip) = gateway.get_external_ip() else {
         return;
     };
-    if !is_public(external_ip) || stopped.try_recv() != Err(mpsc::TryRecvError::Empty) {
+    if !is_public(external_ip) || !active() {
         return;
     }
     let Ok(external_port) = gateway.add_any_port(TCP, local, LEASE_SECONDS, DESCRIPTION) else {
@@ -479,7 +460,7 @@ fn mapping_worker(
     if valid_endpoint(external) && ready.send(external).is_ok() {
         let mut delay = lease / 2;
         while stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout) {
-            if Instant::now() >= expires || route_to(gateway.addr.ip()).ok() != Some(source) {
+            if Instant::now() >= expires || route_to(router).ok() != Some(source) {
                 break;
             }
             if gateway
@@ -493,7 +474,7 @@ fn mapping_worker(
             }
         }
     }
-    if Instant::now() < expires && route_to(gateway.addr.ip()).ok() == Some(source) {
+    if Instant::now() < expires && route_to(router).ok() == Some(source) {
         let _ = gateway.remove_port(TCP, external_port);
     }
 }
@@ -504,12 +485,55 @@ mod tests {
     use crate::invite::Invitation;
 
     #[test]
+    fn only_selected_gateway_can_answer_either_search() {
+        let source = IpAddr::from([192, 168, 0, 106]);
+        let router = IpAddr::from([192, 168, 0, 1]);
+        for target in [None, Some(SocketAddr::new(router, 1900))] {
+            let options = upnp_options(source, router, target);
+            assert!(options.accepts_source(router));
+            assert!(!options.accepts_source(IpAddr::from([192, 168, 0, 2])));
+        }
+    }
+
+    #[test]
+    fn loopback_invalidates_the_entire_invitation() {
+        for address in ["127.0.0.1:8080", "127.1.2.3:8080", "[::1]:8080"] {
+            let endpoints = vec![
+                "192.168.0.1:4321".parse().unwrap(),
+                address.parse().unwrap(),
+            ];
+            assert!(Invitation::new(endpoints, [1; 32]).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the default router's UPnP status without requesting a mapping"]
+    fn direct_gateway_status() {
+        let source = automatic(route_to).unwrap();
+        let interface = get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.ip() == source)
+            .unwrap();
+        let router = mapping::gateway(&interface).unwrap();
+        let gateway = search_gateway(upnp_options(
+            source,
+            router,
+            Some(SocketAddr::new(router, 1900)),
+        ))
+        .unwrap();
+        assert_eq!(gateway.addr.ip(), router);
+        assert!(is_public(gateway.get_external_ip().unwrap()));
+    }
+
+    #[test]
     fn direct_ssdp_keeps_multicast_host_header() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut options = upnp_options(
+            Ipv4Addr::LOCALHOST.into(),
             Ipv4Addr::LOCALHOST.into(),
             Some(socket.local_addr().unwrap()),
         );

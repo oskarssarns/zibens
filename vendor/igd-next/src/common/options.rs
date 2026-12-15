@@ -43,9 +43,8 @@ pub struct SearchOptions {
     pub single_search_timeout: Option<Duration>,
     /// Which IP version(s) of gateway to accept during discovery (defaults to `Both`).
     pub gateway_ip_version: GatewayIpVersion,
-    /// Extra IP addresses trusted for device and service URLs during discovery.
-    /// By default, these URLs must use the SSDP responder's IP address.
-    pub allowed_gateway_ips: Vec<IpAddr>,
+    /// If set, ignore SSDP datagrams from any other IP before reading their URLs.
+    pub expected_gateway: Option<IpAddr>,
 }
 
 impl Default for SearchOptions {
@@ -56,7 +55,7 @@ impl Default for SearchOptions {
             timeout: Some(DEFAULT_TIMEOUT),
             single_search_timeout: Some(RESPONSE_TIMEOUT),
             gateway_ip_version: GatewayIpVersion::Both,
-            allowed_gateway_ips: Vec::new(),
+            expected_gateway: None,
         }
     }
 }
@@ -82,5 +81,14 @@ impl SearchOptions {
             broadcast_address: SocketAddr::V6(SocketAddrV6::new(IPV6_SSDP_LINK_LOCAL, 1900, 0, scope_id)),
             ..Default::default()
         }
+    }
+}
+
+impl SearchOptions {
+    /// Apply the sender constraint before parsing any untrusted SSDP data.
+    pub fn accepts_source(&self, ip: IpAddr) -> bool {
+        let destination = self.broadcast_address.ip();
+        self.expected_gateway.is_none_or(|expected| ip == expected)
+            && (destination.is_multicast() || ip == destination)
     }
 }

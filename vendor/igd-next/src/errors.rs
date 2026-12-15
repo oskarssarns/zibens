@@ -1,15 +1,9 @@
 use std::io;
 use std::str;
-#[cfg(feature = "aio_tokio")]
-use std::string::FromUtf8Error;
-
-#[cfg(feature = "aio_tokio")]
-use tokio::time::error::Elapsed;
 
 /// Errors that can occur when sending the request to the gateway.
 #[derive(thiserror::Error, Debug)]
 pub enum RequestError {
-    #[cfg(feature = "io_sync")]
     #[error("HTTP error {0}")]
     /// attohttp error
     AttoHttpError(#[from] attohttpc::Error),
@@ -25,31 +19,6 @@ pub enum RequestError {
     #[error("Action is not supported by the gateway: {}", _0)]
     /// Action is not supported by the gateway
     UnsupportedAction(String),
-    /// When using the aio feature.
-    #[cfg(feature = "aio_tokio")]
-    #[error("Hyper Error: {0}")]
-    HyperError(#[from] hyper::Error),
-    /// When using the aio feature.
-    #[cfg(feature = "aio_tokio")]
-    #[error("Hyper Client Error: {0}")]
-    HyperClientError(#[from] hyper_util::client::legacy::Error),
-
-    /// http crate error type
-    #[cfg(feature = "aio_tokio")]
-    #[error("Http Error: {0}")]
-    HttpError(#[from] http::Error),
-
-    /// Error parsing HTTP body
-    #[cfg(feature = "aio_tokio")]
-    #[error("UTF-8 Error: {0}")]
-    Utf8Error(#[from] FromUtf8Error),
-}
-
-#[cfg(feature = "aio_tokio")]
-impl From<Elapsed> for RequestError {
-    fn from(_err: Elapsed) -> RequestError {
-        RequestError::IoError(io::Error::new(io::ErrorKind::TimedOut, "control request timed out"))
-    }
 }
 
 /// Errors returned by `Gateway::get_external_ip`
@@ -154,7 +123,6 @@ pub enum AddPortError {
 #[derive(thiserror::Error, Debug)]
 pub enum SearchError {
     /// Http/Hyper error
-    #[cfg(feature = "io_sync")]
     #[error("HTTP error {0}")]
     HttpError(#[from] attohttpc::Error),
     /// Unable to process the response
@@ -172,25 +140,6 @@ pub enum SearchError {
     /// XML processing error
     #[error("XML error: {0}")]
     XmlError(#[from] xmltree::ParseError),
-    /// When using the aio feature.
-    #[cfg(feature = "aio_tokio")]
-    #[error("Hyper Error: {0}")]
-    HyperError(#[from] hyper::Error),
-    /// When using the aio feature.
-    #[cfg(feature = "aio_tokio")]
-    #[error("Hyper Client Error: {0}")]
-    HyperClientError(#[from] hyper_util::client::legacy::Error),
-    /// Error parsing URI
-    #[cfg(feature = "aio_tokio")]
-    #[error("InvalidUri Error: {0}")]
-    InvalidUri(#[from] hyper::http::uri::InvalidUri),
-}
-
-#[cfg(feature = "aio_tokio")]
-impl From<Elapsed> for SearchError {
-    fn from(_err: Elapsed) -> SearchError {
-        SearchError::IoError(io::Error::new(io::ErrorKind::TimedOut, "search timed out"))
-    }
 }
 
 /// Errors than can occur while getting a port mapping

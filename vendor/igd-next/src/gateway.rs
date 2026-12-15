@@ -61,6 +61,7 @@ fn send_soap(addr: SocketAddr, control_url: &str, header: &str, body: &str, ok: 
     } else {
         let response = match RequestBuilder::try_new(Method::POST, target.transport_url()) {
             Ok(request_builder) => request_builder
+                .proxy_settings(attohttpc::ProxySettings::builder().build())
                 .follow_redirects(false)
                 .connect_timeout(DEFAULT_REQUEST_TIMEOUT)
                 .timeout(DEFAULT_REQUEST_TIMEOUT)

@@ -205,8 +205,13 @@ impl Session {
         let spawned = thread::Builder::new()
             .name("zibens-session".to_owned())
             .spawn(move || {
-                let result = run(&job, receiver);
-                job.finish(result);
+                // Linux child threads inherit this restriction. The UI thread is unaffected.
+                #[cfg(target_os = "linux")]
+                if let Err(error) = rustix::thread::set_no_new_privs(true) {
+                    job.finish(Err(error.into()));
+                    return;
+                }
+                job.finish(run(&job, receiver));
             });
         match spawned {
             Ok(worker) => self.worker = Some(worker),
@@ -356,7 +361,7 @@ fn receive(
         })?;
     drop(invitation);
     job.publish(State::Verifying { code })?;
-    let reply = security::client_until(&mut stream, Instant::now() + OFFER_LIFETIME, |io| {
+    let reply = security::exchange_until(&mut stream, Instant::now() + OFFER_LIFETIME, |io| {
         read_byte(io)
     })?;
     match reply {
@@ -364,7 +369,7 @@ fn receive(
         CONFIRM => {}
         _ => return Err(io::Error::other("Unexpected approval message.")),
     }
-    let decision = security::client_until(&mut stream, Instant::now() + CONFIRM_TIMEOUT, |io| {
+    let decision = security::exchange_until(&mut stream, Instant::now() + CONFIRM_TIMEOUT, |io| {
         let mut challenge = [0; CHALLENGE_LEN];
         io.read_exact(&mut challenge)?;
         io.write_all(&[PRESENT])?;
@@ -434,4 +439,27 @@ fn write_byte(stream: &mut (impl Write + ?Sized), byte: u8) -> io::Result<()> {
 
 fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled.")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn session_children_inherit_no_new_privileges_without_changing_caller() {
+    let before = rustix::thread::no_new_privs().unwrap();
+    let mut session = Session::new(|| {});
+    session.start(State::Opening, |_, _| {
+        assert!(rustix::thread::no_new_privs().unwrap());
+        assert!(
+            thread::spawn(rustix::thread::no_new_privs)
+                .join()
+                .unwrap()
+                .unwrap()
+        );
+        Ok(String::new())
+    });
+    session.worker.take().unwrap().join().unwrap();
+    assert!(matches!(
+        session.snapshot(),
+        State::Finished { success: true, .. }
+    ));
+    assert_eq!(rustix::thread::no_new_privs().unwrap(), before);
 }

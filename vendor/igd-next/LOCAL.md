@@ -1,4 +1,7 @@
-Source is the MIT-licensed igd-next 0.18.0 crates.io release, with its original manifest.
-The synchronous search in src/search.rs keeps the standard multicast HOST header for
-direct IPv4 discovery and filters replies by gateway IP before parsing LOCATION.
-Remove this local dependency once upstream supports separate UDP and HOST addresses.
+# Local igd-next subset
+
+Based on the MIT-licensed igd-next 0.18.0 crates.io release. Keep LICENSE with the source.
+Zibens uses the synchronous client. The asynchronous backend, examples and their
+dependencies are omitted. The local changes pin discovery to the interface gateway,
+retain the multicast SSDP Host for direct requests, and keep HTTP traffic on the gateway.
+Revisit the fork when upstream supports these constraints.

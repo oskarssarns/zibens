@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
-const LIFETIME: u32 = 600;
+pub(super) const LIFETIME: u32 = 600;
 
 #[cfg(target_os = "linux")]
 fn linux_gateway(routes: &str, name: &str) -> Option<Ipv4Addr> {
@@ -130,15 +130,13 @@ impl Client {
 }
 
 pub(super) fn serve(
-    interface: &Interface,
+    source: IpAddr,
+    router: IpAddr,
     port: u16,
     ready: &SyncSender<SocketAddr>,
     stopped: &Receiver<()>,
 ) -> bool {
-    let IpAddr::V4(source) = interface.ip() else {
-        return false;
-    };
-    let Some(router) = gateway(interface) else {
+    let IpAddr::V4(source) = source else {
         return false;
     };
     let Ok(socket) = UdpSocket::bind((source, 0)) else {
@@ -158,7 +156,7 @@ pub(super) fn serve(
         port,
     };
     client.maintain(ready, stopped, || {
-        route_to(router).ok() == Some(interface.ip())
+        route_to(router).ok() == Some(source.into())
     })
 }
 

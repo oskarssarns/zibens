@@ -14,7 +14,6 @@ pub fn random_port() -> u16 {
 
 /// Read response body, rejecting a body larger than `max` bytes (and never
 /// buffering more than that) so a malicious or buggy gateway cannot exhaust memory.
-#[cfg(feature = "io_sync")]
 pub fn read_response_body(response: attohttpc::Response, max: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let (_, _, reader) = response.split();

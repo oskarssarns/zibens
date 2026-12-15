@@ -121,7 +121,7 @@ fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDe
             }
         };
 
-        if direct && from.ip() != destination.ip() {
+        if !options.accepts_source(from.ip()) {
             continue;
         }
         let text = match str::from_utf8(&buf[..read]) {
@@ -144,7 +144,7 @@ fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDe
         // gateway can be reached on the interface it answered on.
         let addr = common::linklocal::apply_response_scope(addr, from);
 
-        if endpoint::validate_location(addr, from, &options.allowed_gateway_ips).is_err() {
+        if endpoint::validate_location(addr, from).is_err() {
             debug!("skipping gateway {addr} with an untrusted location");
             continue;
         }
@@ -157,7 +157,6 @@ fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDe
         let urls = match get_control_urls(
             &addr,
             &root_url,
-            &options.allowed_gateway_ips,
             max_time.saturating_sub(start.elapsed()),
         ) {
             Ok(o) => o,
@@ -209,33 +208,11 @@ fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDe
 fn get_control_urls(
     addr: &SocketAddr,
     root_url: &str,
-    allowed: &[std::net::IpAddr],
     timeout: Duration,
 ) -> Result<parsing::DeviceUrls, SearchError> {
-    let target = endpoint::target(*addr, root_url)?;
-    let body = if common::linklocal::is_scoped_link_local(&target.addr) {
-        common::linklocal::raw_http_request(
-            target.addr,
-            "GET",
-            &target.path_and_query,
-            &[],
-            None,
-            timeout,
-            MAX_RESPONSE_BYTES,
-        )?
-    } else {
-        let response = match RequestBuilder::try_new(Method::GET, target.transport_url()) {
-            Ok(request_builder) => request_builder
-                .follow_redirects(false)
-                .connect_timeout(timeout)
-                .timeout(timeout)
-                .send()?,
-            Err(error) => return Err(SearchError::HttpError(error)),
-        };
-        common::read_response_body(response, MAX_RESPONSE_BYTES)?
-    };
+    let body = get_xml(*addr, root_url, timeout)?;
     let mut urls = parsing::parse_device_urls(&body[..])?;
-    endpoint::resolve_device_urls(&mut urls, *addr, root_url, allowed)?;
+    endpoint::resolve_device_urls(&mut urls, *addr, root_url)?;
     Ok(urls)
 }
 
@@ -244,9 +221,17 @@ fn get_schemas(
     control_schema_url: &str,
     timeout: Duration,
 ) -> Result<HashMap<String, Vec<String>>, SearchError> {
-    let target = endpoint::target(*addr, control_schema_url)?;
-    let body = if common::linklocal::is_scoped_link_local(&target.addr) {
-        common::linklocal::raw_http_request(
+    let body = get_xml(*addr, control_schema_url, timeout)?;
+    parsing::parse_schemas(&body[..])
+}
+
+fn get_xml(addr: SocketAddr, path: &str, timeout: Duration) -> Result<Vec<u8>, SearchError> {
+    if timeout.is_zero() {
+        return Err(SearchError::NoResponseWithinTimeout);
+    }
+    let target = endpoint::target(addr, path)?;
+    if common::linklocal::is_scoped_link_local(&target.addr) {
+        Ok(common::linklocal::raw_http_request(
             target.addr,
             "GET",
             &target.path_and_query,
@@ -254,17 +239,17 @@ fn get_schemas(
             None,
             timeout,
             MAX_RESPONSE_BYTES,
-        )?
+        )?)
     } else {
         let response = match RequestBuilder::try_new(Method::GET, target.transport_url()) {
             Ok(request_builder) => request_builder
+                .proxy_settings(attohttpc::ProxySettings::builder().build())
                 .follow_redirects(false)
                 .connect_timeout(timeout)
                 .timeout(timeout)
                 .send()?,
             Err(error) => return Err(SearchError::HttpError(error)),
         };
-        common::read_response_body(response, MAX_RESPONSE_BYTES)?
-    };
-    parsing::parse_schemas(&body[..])
+        Ok(common::read_response_body(response, MAX_RESPONSE_BYTES)?)
+    }
 }
