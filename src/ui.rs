@@ -14,7 +14,10 @@ enum Draft {
     Receive,
 }
 
+const ACCENT: Color32 = Color32::from_rgb(36, 112, 175);
+
 pub struct Desktop {
+    icon: Option<egui::TextureHandle>,
     session: Session,
     stats: Option<stats::TransferStats>,
     network: Network,
@@ -45,7 +48,15 @@ impl Desktop {
                 .insert(egui::TextStyle::Heading, FontId::proportional(28.0));
         });
         let wake = ctx.clone();
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/zibens-256.png"))
+            .ok()
+            .map(|icon| {
+                let size = [icon.width as usize, icon.height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+                ctx.load_texture("zibens", image, egui::TextureOptions::LINEAR)
+            });
         Self {
+            icon,
             session: Session::new(move || wake.request_repaint()),
             stats: None,
             network: Network::Automatic,
@@ -323,30 +334,41 @@ impl Desktop {
     }
 
     fn transferring(&mut self, ui: &mut Ui, progress: Option<&Progress>) {
-        ui.heading(if self.draft == Draft::Receive {
-            "Receiving files"
-        } else {
-            "Sending files"
+        ui.horizontal(|ui| {
+            if let Some(icon) = &self.icon {
+                ui.image((icon.id(), egui::vec2(28.0, 28.0)));
+            }
+            ui.heading(if self.draft == Draft::Receive {
+                "Receiving files"
+            } else {
+                "Sending files"
+            });
         });
         if let Some(p) = progress {
-            ui.label(format!("File {} of {}", p.file_number, p.file_count));
-            ui.strong(&p.name);
-            ui.label(format!(
-                "{} of {} in this file",
-                bytes(p.file_bytes),
-                bytes(p.file_size)
-            ));
+            ui.add(egui::Label::new(RichText::new(&p.name).strong()).truncate())
+                .on_hover_text(&p.name);
+            if p.file_count > 1 {
+                ui.label(format!(
+                    "File {} of {} · {} of {}",
+                    p.file_number,
+                    p.file_count,
+                    bytes(p.file_bytes),
+                    bytes(p.file_size)
+                ));
+            }
             let fraction = if p.total_size == 0 {
                 0.0
             } else {
                 p.total_bytes as f64 / p.total_size as f64
             };
             ui.add(
-                egui::ProgressBar::new(fraction.clamp(0.0, 1.0) as f32).text(format!(
-                    "{} of {} total",
-                    bytes(p.total_bytes),
-                    bytes(p.total_size)
-                )),
+                egui::ProgressBar::new(fraction.clamp(0.0, 1.0) as f32)
+                    .fill(ACCENT)
+                    .text(format!(
+                        "{} of {} total",
+                        bytes(p.total_bytes),
+                        bytes(p.total_size)
+                    )),
             );
             let now = Instant::now();
             self.stats
@@ -359,7 +381,6 @@ impl Desktop {
                 "Waiting for the receiver to accept the files…"
             });
         }
-        self.cancel_button(ui);
     }
 
     fn cancel_button(&mut self, ui: &mut Ui) {
@@ -369,8 +390,7 @@ impl Desktop {
         }
     }
 
-    fn screen(&mut self, ui: &mut Ui) {
-        let state = self.session.snapshot();
+    fn screen(&mut self, ui: &mut Ui, state: State) {
         if !matches!(state, State::Transferring { progress: Some(_) }) {
             self.stats = None;
         }
@@ -435,13 +455,27 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let state = self.session.snapshot();
+        if matches!(state, State::Transferring { .. }) {
+            egui::TopBottomPanel::bottom("transfer_actions").show(ctx, |ui| {
+                egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                    self.cancel_button(ui);
+                });
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
+                    self.screen(ui, state);
+                });
+            });
+            return;
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("desktop")
                 .show(ui, |ui| {
                     egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        self.screen(ui);
+                        self.screen(ui, state);
                     });
                 });
         });
@@ -484,7 +518,7 @@ fn verification_code(ui: &mut Ui, code: &VerificationCode) {
 }
 
 fn primary(text: &str) -> Button<'_> {
-    Button::new(RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(30, 87, 131))
+    Button::new(RichText::new(text).color(Color32::WHITE)).fill(ACCENT)
 }
 
 fn bytes(amount: u64) -> String {
