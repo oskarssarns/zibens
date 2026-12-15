@@ -1,0 +1,66 @@
+name: Single PR7 UI capture
+on:
+  push:
+    branches: ['preview/pr7-transfer-8c7e2a0']
+    paths: ['.github/workflows/preview.yml']
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth xdotool imagemagick libgl1-mesa-dri libxkbcommon-x11-0 libwayland-dev
+      - name: Feed simulated progress into the existing transfer view
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('src/ui/stats.rs')
+          s=p.read_text().replace('fn sample(&mut self,','pub(super) fn sample(&mut self,').replace('ui.collapsing("Details", |ui| {','egui::CollapsingHeader::new("Details").default_open(true).show(ui, |ui| {')
+          p.write_text(s)
+          p=Path('src/ui.rs')
+          s=p.read_text()
+          target='let state = self.session.snapshot();'
+          assert s.count(target)==1
+          p.write_text(s.replace(target, '''
+              self.draft = Draft::Receive;
+              let start = Instant::now() - Duration::from_secs(60);
+              let mut data = stats::TransferStats::new(start, 0);
+              let mut n = 0u64;
+              for i in 1u64..=60 {
+                  let rate = if (25..30).contains(&i) {0} else {12 + (i*7%5) + (i/8%3)*3};
+                  n += rate*1048576;
+                  data.sample(start+Duration::from_secs(i), n);
+              }
+              self.stats=Some(data);
+              let state = State::Transferring { progress: Some(Progress {
+                  name:"Summer_trip.mp4".into(), file_number:1, file_count:1,
+                  file_bytes:n, total_bytes:n, file_size:1500*1048576, total_size:1500*1048576
+              }) };
+          '''))
+          PY
+      - run: cargo build --locked --bin zibens
+      - name: Capture the actual application window
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -eu <<'SH'
+          target/debug/zibens &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          id=$(timeout 30 xdotool search --sync --onlyvisible --name '^Zibens$' | head -1)
+          test -n "$id"
+          xdotool mousemove 1200 740
+          sleep 3
+          import -window "$id" zibens.png
+          identify zibens.png
+          SH
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zibens-preview
+          path: zibens.png
+          retention-days: 7
