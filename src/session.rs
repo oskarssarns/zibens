@@ -4,6 +4,7 @@ mod offer;
 
 use crate::invite::Invitation;
 use crate::network;
+pub use crate::network::{Network, addresses};
 use crate::protocol::Manifest;
 use crate::security;
 pub use crate::security::VerificationCode;
@@ -75,7 +76,7 @@ pub enum State {
 
 enum Command {
     Select(Vec<PathBuf>),
-    Create,
+    Create(Network, bool),
     Decide { id: u64, approve: bool },
     AcceptIncoming,
     Cancel,
@@ -127,7 +128,9 @@ impl Session {
                     total_bytes: selection.total_bytes(),
                 })?;
                 match commands.recv() {
-                    Ok(Command::Create) => return offer::send(job, commands, selection),
+                    Ok(Command::Create(network, upnp)) => {
+                        return offer::send(job, commands, selection, network, upnp);
+                    }
                     Ok(Command::Select(next)) => paths = next,
                     _ => return Err(cancelled()),
                 }
@@ -136,15 +139,25 @@ impl Session {
     }
 
     pub fn create_offer(&mut self) {
+        self.create_offer_on(Network::Automatic, false);
+    }
+
+    pub fn create_offer_on(&mut self, network: Network, upnp: bool) {
         let mut inner = self.job.inner();
-        if matches!(inner.state, State::Ready { .. }) && self.command(Command::Create) {
+        if matches!(inner.state, State::Ready { .. })
+            && self.command(Command::Create(network, upnp))
+        {
             inner.state = State::Opening;
         }
     }
 
     pub fn connect(&mut self, invitation: String, destination: PathBuf) {
+        self.connect_routed(invitation, destination, false);
+    }
+
+    pub fn connect_routed(&mut self, invitation: String, destination: PathBuf, routed: bool) {
         self.start(State::Connecting, move |job, commands| {
-            receive(job, commands, invitation, destination)
+            receive(job, commands, invitation, destination, routed)
         });
     }
 
@@ -330,12 +343,13 @@ fn receive(
     commands: Receiver<Command>,
     link: String,
     path: PathBuf,
+    routed: bool,
 ) -> io::Result<String> {
     let invitation = Invitation::parse(&link)?;
     drop(link);
     let destination = transfer::Destination::open(&path)?;
     let (mut stream, code, _guard) =
-        network::dial(&invitation.endpoints, &job.cancelled, |socket| {
+        network::dial(&invitation.endpoints, &job.cancelled, routed, |socket| {
             let guard = job.track(&socket)?;
             let (stream, code) = security::connect(socket, &invitation)?;
             Ok((stream, code, guard))

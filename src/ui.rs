@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, FontId, RichText, Ui};
 use rfd::FileDialog;
+use zibens::session::{Network, addresses};
 use zibens::session::{Peer, Progress, Session, State, VerificationCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,6 +14,10 @@ enum Draft {
 
 pub struct Desktop {
     session: Session,
+    network: Network,
+    upnp: bool,
+    routed: bool,
+    adapters: Option<std::io::Result<Vec<(String, std::net::IpAddr)>>>,
     draft: Draft,
     invitation: String,
     destination: Option<PathBuf>,
@@ -39,6 +44,10 @@ impl Desktop {
         let wake = ctx.clone();
         Self {
             session: Session::new(move || wake.request_repaint()),
+            network: Network::Automatic,
+            upnp: false,
+            routed: false,
+            adapters: None,
             draft: Draft::Home,
             invitation: String::new(),
             destination: dirs::download_dir(),
@@ -49,6 +58,7 @@ impl Desktop {
     }
 
     fn choose_files(&mut self) {
+        self.upnp = false;
         if let Some(paths) = FileDialog::new()
             .set_title("Select files to share")
             .pick_files()
@@ -93,6 +103,10 @@ impl Desktop {
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
         ui.add_space(4.0);
+        ui.checkbox(&mut self.routed, "Allow other private subnets for this connection");
+        if self.routed {
+            ui.label("Only for trusted VPN links. Uses OS routes and does not enforce a VPN.");
+        }
         ui.strong("Save files to");
         if let Some(path) = &self.destination {
             ui.label(path.display().to_string());
@@ -112,12 +126,67 @@ impl Desktop {
             if ui.add_enabled(ready, primary("Connect")).clicked()
                 && let Some(path) = self.destination.clone()
             {
-                self.session
-                    .connect(std::mem::take(&mut self.invitation), path);
+                self.session.connect_routed(
+                    std::mem::take(&mut self.invitation),
+                    path,
+                    std::mem::take(&mut self.routed),
+                );
             }
             if ui.button("Back").clicked() {
+                self.routed = false;
                 self.invitation.clear();
                 self.draft = Draft::Home;
+            }
+        });
+    }
+
+    fn network_settings(&mut self, ui: &mut Ui) {
+        let label = match &self.network {
+            Network::Automatic => "Automatic".to_owned(),
+            Network::Local(name, ip) => format!("Local only · {name} · {ip}"),
+            Network::Specific(name, ip) => format!("{name} · {ip}"),
+        };
+        ui.label(format!("Network: {label}"));
+        ui.collapsing("Advanced network settings", |ui| {
+            let previous = self.network.clone();
+            ui.radio_value(&mut self.network, Network::Automatic, "Automatic");
+            ui.label("Uses the current internet route. For VPN sharing, select its address below.");
+            if self.adapters.is_none() || ui.button("Refresh addresses").clicked() {
+                self.adapters = Some(addresses());
+            }
+            match &self.adapters {
+                Some(Ok(list)) => {
+                    for (name, ip) in list {
+                        let label = format!("{name} · {ip}");
+                        let private = match ip {
+                            std::net::IpAddr::V4(v) => v.is_private(),
+                            std::net::IpAddr::V6(v) => v.is_unique_local(),
+                        };
+                        if private {
+                            ui.radio_value(
+                                &mut self.network,
+                                Network::Local(name.clone(), *ip),
+                                format!("Local network only · {label}"),
+                            );
+                        }
+                        ui.radio_value(
+                            &mut self.network,
+                            Network::Specific(name.clone(), *ip),
+                            format!("Specific interface · {label}"),
+                        );
+                    }
+                }
+                Some(Err(error)) => {
+                    ui.label(error.to_string());
+                }
+                None => {}
+            }
+            if self.network != previous {
+                self.upnp = false;
+            }
+            if matches!(&self.network, Network::Specific(_, std::net::IpAddr::V4(ip)) if ip.is_private()) {
+                ui.checkbox(&mut self.upnp, "Allow UPnP for this link");
+                ui.label("Opens a router port and may reveal your public IP. Leave off for VPN.");
             }
         });
     }
@@ -130,9 +199,14 @@ impl Desktop {
             bytes(total)
         ));
         file_list(ui, "selected_files", files);
+        self.network_settings(ui);
+        if self.upnp {
+            ui.strong("UPnP enabled for this link · May expose your public IP");
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.add(primary("Create link")).clicked() {
-                self.session.create_offer();
+                self.session.create_offer_on(self.network.clone(), self.upnp);
+                self.upnp = false;
             }
             if ui.button("Change files…").clicked() {
                 self.choose_files();
@@ -194,7 +268,7 @@ impl Desktop {
             ui.label(format!("Expires in {}m {:02}s", seconds / 60, seconds % 60));
         });
         if local_only {
-            ui.label("Available on your local network.");
+            ui.label("Private address only. The receiver needs a route to your LAN or VPN.");
         }
         ui.separator();
         if remaining.is_zero() {
@@ -282,6 +356,7 @@ impl Desktop {
 
     fn cancel_button(&mut self, ui: &mut Ui) {
         if ui.button("Cancel").clicked() {
+            self.upnp = false;
             self.session.cancel();
         }
     }

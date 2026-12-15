@@ -214,12 +214,15 @@ pub(super) fn send(
     job: &Arc<Job>,
     commands: Receiver<Command>,
     mut selection: Selection,
+    network: crate::network::Network,
+    upnp: bool,
 ) -> io::Result<String> {
     job.publish(State::Opening)?;
-    let mut listener = Listener::bind(&job.cancelled)?;
+    let mut listener = Listener::bind(&job.cancelled, network, upnp)?;
     let offer = Offer::new(&listener)?;
     offer.show(job, None)?;
     let mut receiver = offer.await_receiver(job, &listener, commands)?;
+    listener.check_network(receiver.stream.sock.peer_addr()?.ip())?;
     listener.close_listener();
     drop(offer);
     socket_timeouts(&receiver.stream.sock, TRANSFER_IDLE_TIMEOUT)?;

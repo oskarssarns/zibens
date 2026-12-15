@@ -1,21 +1,23 @@
-# zibens
-Lightning-fast, secure, serverless peer-to-peer file sharing
+# Zibens
 
-## Download
+Encrypted peer-to-peer file sharing for Windows, macOS and Linux.
 
-Prebuilt packages are listed under [GitHub Releases](https://github.com/oskarssarns/zibens/releases) when a release is available. The Debian and Ubuntu package installs Zibens, its launcher, and its icon together.
+[Download Zibens](https://github.com/oskarssarns/zibens/releases)
+
+## Network
+
+**Automatic** uses one address from your system’s internet route. Open **Advanced network settings** to limit transfers to your local subnet or select a specific address, such as your VPN’s.
+
+- For VPN-only transfers, use your VPN’s kill switch.
+- UPnP is off by default. Enabling it can open a router port and reveal your public IP.
+- Enable **Allow other private subnets** only for trusted links.
 
 ## Build from source
 
-Download the source archive for the release you want, or check out the matching Git tag. Install a current stable Rust toolchain and a C compiler. For Windows with Rust's MSVC toolchain, install the Windows SDK as well.
-
-Run this from the source directory.
+Install stable Rust and a C compiler. Windows MSVC also requires the Windows SDK.
 
 ```sh
 cargo build --release --locked
 ```
 
-The executable is `target/release/zibens` on Linux and macOS and `target/release/zibens.exe` on Windows. The Windows executable includes the icon.
-
-- For a Debian or Ubuntu package, build on the target distribution with `cargo-deb` using `cargo deb --locked --maintainer 'Name <email>'`.
-- For a macOS application bundle with the icon, use `cargo bundle --release` with `cargo-bundle`.
+Find the executable in `target/release/`.
