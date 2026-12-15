@@ -98,6 +98,8 @@ impl Desktop {
                 ui.memory_mut(|memory| memory.request_focus(egui::Id::new("invitation")));
             }
         });
+        ui.add_space(8.0);
+        ui.weak(concat!("Zibens v", env!("CARGO_PKG_VERSION")));
     }
 
     fn receive_form(&mut self, ui: &mut Ui) {
