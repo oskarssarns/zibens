@@ -1,0 +1,124 @@
+name: Desktop releases
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check version and prepare output
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          version=$(cargo metadata --locked --no-deps --format-version 1 | "$py" -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir dist
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libxcb1-dev libdbus-1-dev
+      - name: Build native executable
+        run: cargo build --locked --release --bin zibens
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        run: |
+          test -s target/release/zibens.exe
+          cp target/release/zibens.exe dist/Zibens-windows-x64.exe
+      - name: Package Linux x64
+        if: runner.os == 'Linux'
+        run: |
+          test -x target/release/zibens
+          tar -czf dist/Zibens-linux-x64.tar.gz -C target/release zibens
+          cargo install cargo-deb --locked
+          cargo deb --no-build --maintainer 'Oskars <87277458+oskarssarns@users.noreply.github.com>' --output dist/Zibens-linux-amd64.deb
+          dpkg-deb --contents dist/Zibens-linux-amd64.deb
+      - name: Package universal macOS app
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --locked --release --bin zibens --target x86_64-apple-darwin
+          app=Zibens.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources"
+          cp assets/icons/zibens.icns "$app/Resources/"
+          lipo -create target/release/zibens target/x86_64-apple-darwin/release/zibens -output "$app/MacOS/zibens"
+          lipo -verify_arch arm64 x86_64 "$app/MacOS/zibens"
+          python3 - <<'PY'
+          import os, plistlib
+          with open("Zibens.app/Contents/Info.plist", "wb") as file:
+              plistlib.dump({
+                  "CFBundleName": "Zibens",
+                  "CFBundleIdentifier": "local.zibens",
+                  "CFBundleExecutable": "zibens",
+                  "CFBundleIconFile": "zibens.icns",
+                  "CFBundlePackageType": "APPL",
+                  "CFBundleVersion": os.environ["VERSION"],
+                  "CFBundleShortVersionString": os.environ["VERSION"],
+                  "NSHighResolutionCapable": True,
+              }, file)
+          PY
+          plutil -lint "$app/Info.plist"
+          codesign --force --sign - Zibens.app
+          codesign --verify --strict Zibens.app
+          ditto -c -k --keepParent Zibens.app dist/Zibens-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Verify assets and publish GitHub Release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(Zibens-windows-x64.exe Zibens-linux-x64.tar.gz Zibens-linux-amd64.deb Zibens-macos-universal.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "Zibens $GITHUB_REF_NAME"
