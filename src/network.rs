@@ -404,6 +404,31 @@ fn start_mapping(port: u16, interface: Interface, cancelled: &AtomicBool) -> Opt
     None
 }
 
+fn upnp_options(source: IpAddr, direct: Option<SocketAddr>) -> SearchOptions {
+    let mut options = SearchOptions::default();
+    options.bind_addr = SocketAddr::new(source, 0);
+    options.gateway_ip_version = GatewayIpVersion::V4;
+    options.timeout = Some(Duration::from_millis(1500));
+    options.single_search_timeout = Some(Duration::from_millis(700));
+    if let Some(destination) = direct {
+        options.broadcast_address = destination;
+    }
+    options
+}
+
+fn discover_upnp(interface: &Interface, stopped: &mpsc::Receiver<()>) -> Option<igd_next::Gateway> {
+    let source = interface.ip();
+    if let Ok(gateway) = search_gateway(upnp_options(source, None)) {
+        return Some(gateway);
+    }
+    if stopped.try_recv() != Err(mpsc::TryRecvError::Empty) {
+        return None;
+    }
+    let router = mapping::gateway(interface)?;
+    let address = SocketAddr::new(router, 1900);
+    search_gateway(upnp_options(source, Some(address))).ok()
+}
+
 fn mapping_worker(
     port: u16,
     interface: &Interface,
@@ -417,13 +442,8 @@ fn mapping_worker(
     {
         return;
     }
-    let mut options = SearchOptions::default();
     let source = interface.ip();
-    options.bind_addr = SocketAddr::new(source, 0);
-    options.gateway_ip_version = GatewayIpVersion::V4;
-    options.timeout = Some(Duration::from_secs(2));
-    options.single_search_timeout = Some(Duration::from_millis(700));
-    let Ok(gateway) = search_gateway(options) else {
+    let Some(gateway) = discover_upnp(interface, &stopped) else {
         return;
     };
     if stopped.try_recv() != Err(mpsc::TryRecvError::Empty)
@@ -482,6 +502,39 @@ fn mapping_worker(
 mod tests {
     use super::*;
     use crate::invite::Invitation;
+
+    #[test]
+    fn direct_ssdp_keeps_multicast_host_header() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut options = upnp_options(
+            Ipv4Addr::LOCALHOST.into(),
+            Some(socket.local_addr().unwrap()),
+        );
+        options.timeout = Some(Duration::from_millis(100));
+        let worker = thread::spawn(move || search_gateway(options));
+        let mut buf = [0; 1024];
+        let (n, peer) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+        let request = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            request
+                .lines()
+                .any(|line| line == "Host:239.255.255.250:1900")
+        );
+        assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a local UPnP gateway and temporarily maps a TCP port"]
+    fn automatic_offer_publishes_a_public_mapping() {
+        let listener = Listener::bind(&AtomicBool::new(false), Network::Automatic, true).unwrap();
+        let lease = listener._lease.as_ref().expect("no temporary mapping");
+        assert!(is_public(lease.external.ip()));
+        assert!(listener.endpoints().contains(&lease.external));
+    }
 
     #[test]
     fn public_ipv6_must_belong_to_the_same_unambiguous_adapter() {

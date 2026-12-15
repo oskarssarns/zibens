@@ -26,7 +26,7 @@ fn linux_gateway(routes: &str, name: &str) -> Option<Ipv4Addr> {
         .map(|(_, ip)| ip)
 }
 
-fn gateway(interface: &Interface) -> Option<IpAddr> {
+pub(super) fn gateway(interface: &Interface) -> Option<IpAddr> {
     #[cfg(target_os = "linux")]
     let ip = IpAddr::V4(linux_gateway(
         &std::fs::read_to_string("/proc/net/route").ok()?,

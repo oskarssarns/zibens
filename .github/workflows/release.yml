@@ -5,6 +5,11 @@ on:
     paths:
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      windows_linux_only:
+        description: Build only Windows and Linux portable binaries
+        type: boolean
+        default: false
   push:
     tags: ['v*']
 
@@ -20,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-22.04, macos-15]
+        os: ${{ fromJSON(inputs.windows_linux_only && '["windows-2025","ubuntu-22.04"]' || '["windows-2025","ubuntu-22.04","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -58,6 +63,9 @@ jobs:
         run: |
           test -x target/release/zibens
           tar -czf dist/Zibens-linux-x64.tar.gz -C target/release zibens
+      - name: Package Debian installer
+        if: runner.os == 'Linux' && !inputs.windows_linux_only
+        run: |
           cargo install cargo-deb --locked
           cargo deb --no-build --maintainer 'Oskars <87277458+oskarssarns@users.noreply.github.com>' --output dist/Zibens-linux-amd64.deb
           dpkg-deb --contents dist/Zibens-linux-amd64.deb
