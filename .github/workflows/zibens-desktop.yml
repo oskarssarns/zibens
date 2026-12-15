@@ -63,3 +63,5 @@ jobs:
           test "$(ls -1 zibens-* | wc -l)" -eq 4
           sha256sum zibens-* > SHA256SUMS.txt
           gh release create "desktop-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Zibens desktop ${GITHUB_SHA:0:8}" --notes "Unsigned desktop binaries. Extract the tar.gz on Linux and macOS. Older invitation links are no longer supported." zibens-* SHA256SUMS.txt
+
+# Release rebuild after merging desktop packaging and transfer UI (e78360f).
