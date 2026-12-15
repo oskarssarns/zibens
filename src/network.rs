@@ -10,100 +10,129 @@ use igd_next::{GatewayIpVersion, PortMappingProtocol::TCP, SearchOptions, search
 
 use crate::invite::MAX_ENDPOINTS;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    #[default]
+    Automatic,
+    Local(String, IpAddr),
+    Specific(String, IpAddr),
+}
+
+pub fn addresses() -> io::Result<Vec<(String, IpAddr)>> {
+    Ok(get_if_addrs()?
+        .into_iter()
+        .filter(|i| usable(i.ip()))
+        .map(|i| (i.name.clone(), i.ip()))
+        .collect())
+}
+
+fn usable(ip: IpAddr) -> bool {
+    !ip.is_loopback() && valid_endpoint(SocketAddr::new(ip, 1))
+}
+
+fn route_to(target: IpAddr) -> io::Result<IpAddr> {
+    let source = if target.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind((source, 0))?;
+    socket.connect((target, 443))?;
+    Ok(socket.local_addr()?.ip())
+}
+
+fn automatic(route: impl Fn(IpAddr) -> io::Result<IpAddr>) -> io::Result<IpAddr> {
+    // Never combine a VPN's IPv4 address with another adapter's public IPv6.
+    let v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let v6 = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+    let ip = match route(v4) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable) => route(v6)?,
+        result => result?,
+    };
+    if !usable(ip) {
+        return Err(io::Error::other("Choose a network in Advanced"));
+    }
+    Ok(ip)
+}
+
+fn selected(name: &str, ip: IpAddr) -> io::Result<Interface> {
+    let mut matches = get_if_addrs()?.into_iter().filter(|i| i.ip() == ip);
+    if let Some(i) = matches.next()
+        && matches.next().is_none()
+        && i.name == name
+        && usable(ip)
+    {
+        return Ok(i);
+    }
+    Err(io::Error::other("Selected network unavailable or ambiguous"))
+}
+
 pub(crate) struct Listener {
     sockets: Vec<TcpListener>,
     endpoints: Vec<SocketAddr>,
+    local_only: bool,
+    pinned: Option<(String, IpAddr)>,
     _lease: Option<GatewayLease>,
 }
 
 impl Listener {
-    pub(crate) fn bind(cancelled: &AtomicBool) -> io::Result<Self> {
-        let interfaces = get_if_addrs()?;
-        let mut endpoints = Vec::new();
-        let mut sockets = Vec::new();
-        let mut v4_port = None;
-        let mut last_error = None;
-        // Bind each available family independently. OS dual-stack defaults differ,
-        // and the two listeners need not receive the same ephemeral port.
-        for bind_ip in [
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        ] {
-            let socket = match TcpListener::bind((bind_ip, 0)) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error);
-                    continue;
+    pub(crate) fn bind(
+        cancelled: &AtomicBool,
+        network: Network,
+        upnp: bool,
+    ) -> io::Result<Self> {
+        let local_only = matches!(&network, Network::Local(..));
+        let mut mapping = None;
+        let mut pinned = None;
+        let ip = match network {
+            Network::Automatic => automatic(route_to)?,
+            Network::Local(name, ip) => {
+                if is_public(ip) {
+                    return Err(io::Error::other("Choose a private local address"));
                 }
-            };
-            let port = socket.local_addr()?.port();
-            socket.set_nonblocking(true)?;
-            if bind_ip.is_ipv4() {
-                v4_port = Some(port);
+                selected(&name, ip)?;
+                pinned = Some((name, ip));
+                ip
             }
-            for interface in &interfaces {
-                let ip = interface.ip();
-                let endpoint = SocketAddr::new(ip, port);
-                if bind_ip.is_ipv4() == ip.is_ipv4()
-                    && valid_endpoint(endpoint)
-                    && !endpoints.contains(&endpoint)
-                {
-                    endpoints.push(endpoint);
+            Network::Specific(name, ip) => {
+                let interface = selected(&name, ip)?;
+                if upnp && matches!(ip, IpAddr::V4(v4) if v4.is_private()) {
+                    mapping = Some(interface);
                 }
+                pinned = Some((name, ip));
+                ip
             }
-            sockets.push(socket);
-        }
-        if sockets.is_empty() {
-            return Err(last_error.unwrap_or_else(|| io::Error::other("Could not open a listener")));
-        }
-        if endpoints.iter().any(|address| !address.ip().is_loopback()) {
-            endpoints.retain(|address| !address.ip().is_loopback());
-        }
-        if endpoints.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "No usable network interface",
-            ));
-        }
-        let lease = v4_port
-            .filter(|_| {
-                endpoints
-                    .iter()
-                    .any(|a| a.is_ipv4() && !a.ip().is_loopback())
-            })
-            .and_then(|port| start_mapping(port, interfaces, cancelled));
+        };
+        let socket = TcpListener::bind((ip, 0))?;
+        socket.set_nonblocking(true)?;
+        let address = socket.local_addr()?;
+        let lease = mapping.and_then(|i| start_mapping(address.port(), vec![i], cancelled));
         if cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Offer cancelled",
-            ));
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        // Reserve room for a local route, a native public route and a mapped route
-        // even on hosts with many VPN adapters or temporary IPv6 addresses.
-        let mut selected = Vec::new();
-        for public in [false, true] {
-            if let Some(&address) = endpoints.iter().find(|a| is_public(a.ip()) == public) {
-                selected.push(address);
-            }
-        }
-        if let Some(mapping) = &lease
-            && !selected.contains(&mapping.external)
-        {
-            selected.push(mapping.external);
-        }
-        for address in endpoints {
-            if selected.len() == MAX_ENDPOINTS {
-                break;
-            }
-            if !selected.contains(&address) {
-                selected.push(address);
-            }
+        let mut endpoints = vec![address];
+        if let Some(mapping) = &lease {
+            endpoints.push(mapping.external);
         }
         Ok(Self {
-            sockets,
-            endpoints: selected,
+            sockets: vec![socket],
+            endpoints,
+            local_only,
+            pinned,
             _lease: lease,
         })
+    }
+
+    pub(crate) fn check_network(&self, peer: IpAddr) -> io::Result<()> {
+        if let Some((name, ip)) = &self.pinned {
+            let current = selected(name, *ip)?;
+            if route_to(peer).ok() != Some(*ip)
+                || (self.local_only && !on_local_subnet(peer, &[current]))
+            {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn endpoints(&self) -> &[SocketAddr] {
@@ -119,7 +148,8 @@ impl Listener {
     pub(crate) fn accept(&self) -> io::Result<TcpStream> {
         for socket in &self.sockets {
             match socket.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
+                    self.check_network(peer.ip())?;
                     stream.set_nonblocking(false)?;
                     stream.set_nodelay(true)?;
                     return Ok(stream);
@@ -139,9 +169,9 @@ impl Listener {
 pub(crate) fn dial<T>(
     endpoints: &[SocketAddr],
     cancelled: &AtomicBool,
+    routed: bool,
     mut authenticate: impl FnMut(TcpStream) -> io::Result<T>,
 ) -> io::Result<T> {
-    let interfaces = get_if_addrs().unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(24);
     for endpoint in endpoints.iter().take(MAX_ENDPOINTS) {
         if cancelled.load(Ordering::Acquire) {
@@ -154,7 +184,7 @@ pub(crate) fn dial<T>(
         if remaining.is_zero() {
             break;
         }
-        if !valid_endpoint(*endpoint) || !reachable_route(endpoint.ip(), &interfaces) {
+        if !valid_endpoint(*endpoint) || !reachable_route(endpoint.ip(), routed) {
             continue;
         }
         let Ok(socket) =
@@ -233,11 +263,21 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
 }
 
-fn reachable_route(ip: IpAddr, interfaces: &[Interface]) -> bool {
+fn reachable_route(ip: IpAddr, routed: bool) -> bool {
     if is_public(ip) || ip.is_loopback() {
         return true;
     }
-    on_local_subnet(ip, interfaces)
+    let Ok(source) = route_to(ip) else {
+        return false;
+    };
+    if !usable(source) || is_public(source) {
+        return false;
+    }
+    routed || get_if_addrs().is_ok_and(|interfaces| {
+        interfaces.iter().any(|i| {
+            i.ip() == source && on_local_subnet(ip, std::slice::from_ref(i))
+        })
+    })
 }
 
 fn on_local_subnet(ip: IpAddr, interfaces: &[Interface]) -> bool {
@@ -333,6 +373,8 @@ fn mapping_worker(
     const LEASE_SECONDS: u32 = 600;
     const DESCRIPTION: &str = "Zibens file transfer";
     let mut options = SearchOptions::default();
+    let source = interfaces.first().expect("selected mapping interface").ip();
+    options.bind_addr = SocketAddr::new(source, 0);
     options.gateway_ip_version = GatewayIpVersion::V4;
     options.timeout = Some(Duration::from_secs(2));
     options.single_search_timeout = Some(Duration::from_millis(700));
@@ -353,7 +395,10 @@ fn mapping_worker(
     let Ok(route) = route.local_addr() else {
         return;
     };
-    let local = SocketAddr::new(route.ip(), port);
+    if route.ip() != source {
+        return;
+    }
+    let local = SocketAddr::new(source, port);
     let Ok(external_ip) = gateway.get_external_ip() else {
         return;
     };
@@ -369,7 +414,7 @@ fn mapping_worker(
     if valid_endpoint(external) && ready.send(external).is_ok() {
         let mut delay = lease / 2;
         while stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout) {
-            if Instant::now() >= expires {
+            if Instant::now() >= expires || route_to(gateway.addr.ip()).ok() != Some(source) {
                 break;
             }
             if gateway
@@ -383,7 +428,55 @@ fn mapping_worker(
             }
         }
     }
-    if Instant::now() < expires {
+    if Instant::now() < expires && route_to(gateway.addr.ip()).ok() == Some(source) {
         let _ = gateway.remove_port(TCP, external_port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_uses_one_route_without_enumerating_other_families() {
+        let vpn = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2));
+        let chosen = automatic(|target| {
+            assert!(target.is_ipv4());
+            Ok(vpn)
+        });
+        assert_eq!(chosen.unwrap(), vpn);
+    }
+
+    #[test]
+    fn automatic_supports_ipv6_only_hosts() {
+        let v6: IpAddr = "fd00::7".parse().unwrap();
+        let chosen = automatic(|target| {
+            if target.is_ipv4() {
+                Err(io::ErrorKind::NetworkUnreachable.into())
+            } else {
+                Ok(v6)
+            }
+        });
+        assert_eq!(chosen.unwrap(), v6);
+    }
+
+    #[test]
+    fn policy_errors_and_invalid_sources_do_not_trigger_fallback() {
+        assert!(automatic(|target| {
+            assert!(target.is_ipv4());
+            Err(io::ErrorKind::PermissionDenied.into())
+        }).is_err());
+        for ip in ["127.0.0.1", "0.0.0.0", "169.254.1.1", "::", "::1"] {
+            assert!(automatic(|_| Ok(ip.parse().unwrap())).is_err());
+        }
+    }
+
+    #[test]
+    fn local_rejects_public_and_specific_never_falls_back() {
+        let cancelled = AtomicBool::new(false);
+        let public = Network::Local("test".into(), "8.8.8.8".parse().unwrap());
+        assert!(Listener::bind(&cancelled, public, true).is_err());
+        let missing = Network::Specific("no-such-adapter".into(), "10.1.2.3".parse().unwrap());
+        assert!(Listener::bind(&cancelled, missing, false).is_err());
     }
 }
