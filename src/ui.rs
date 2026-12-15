@@ -1,3 +1,4 @@
+mod emoji;
 mod stats;
 
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Button, Color32, FontId, RichText, Ui};
 use rfd::FileDialog;
 use zibens::session::{Network, addresses};
-use zibens::session::{Peer, Progress, Session, State, VerificationCode};
+use zibens::session::{Peer, Progress, Session, State};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draft {
@@ -323,7 +324,7 @@ impl Desktop {
         }
         self.displayed_peer = Some(peer.id);
         ui.push_id(("receiver", peer.id), |ui| {
-            verification_code(ui, &peer.code);
+            emoji::verification_code(ui, &peer.code);
             ui.label("Approve only when the receiver confirms the entire sequence matches.");
             ui.add_enabled_ui(!self.decision_sent, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -420,7 +421,7 @@ impl Desktop {
             }
             State::Verifying { code } => {
                 ui.heading("Verify the connection");
-                verification_code(ui, &code);
+                emoji::verification_code(ui, &code);
                 ui.label("Compare the sequence with the sender over a trusted channel. You can review the files after the sender approves.");
                 self.cancel_button(ui);
             }
@@ -507,17 +508,6 @@ fn file_list(ui: &mut Ui, id: &str, files: &[(String, u64)]) {
                     }
                 },
             );
-    });
-}
-
-fn verification_code(ui: &mut Ui, code: &VerificationCode) {
-    ui.strong("Compare these symbols in order");
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for &pair in code {
-                ui.label(RichText::new(pair).size(19.0).strong());
-            }
-        });
     });
 }
 
