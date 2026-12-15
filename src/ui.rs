@@ -460,7 +460,12 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let state = self.session.snapshot();
+        self.show(ctx, self.session.snapshot());
+    }
+}
+
+impl Desktop {
+    fn show(&mut self, ctx: &egui::Context, state: State) {
         if matches!(state, State::Transferring { .. }) {
             egui::TopBottomPanel::bottom("transfer_actions").show(ctx, |ui| {
                 egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
