@@ -1,0 +1,65 @@
+name: Zibens desktop release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/zibens-desktop.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: windows-2025
+            platform: windows-x86_64
+          - os: macos-15
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked --bin zibens
+      - shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/zibens.exe "dist/zibens-$PLATFORM.exe"
+          else
+            tar -C target/release -czf "$PWD/dist/zibens-$PLATFORM.tar.gz" zibens
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zibens-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zibens-*
+          merge-multiple: true
+          path: dist
+      - working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(ls -1 zibens-* | wc -l)" -eq 4
+          sha256sum zibens-* > SHA256SUMS.txt
+          gh release create "desktop-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Zibens desktop ${GITHUB_SHA:0:8}" --notes "Unsigned desktop binaries. Extract the tar.gz on Linux and macOS. Older invitation links are no longer supported." zibens-* SHA256SUMS.txt
