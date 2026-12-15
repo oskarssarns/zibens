@@ -1,3 +1,5 @@
+mod stats;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,7 @@ enum Draft {
 
 pub struct Desktop {
     session: Session,
+    stats: Option<stats::TransferStats>,
     network: Network,
     upnp: bool,
     routed: bool,
@@ -44,6 +47,7 @@ impl Desktop {
         let wake = ctx.clone();
         Self {
             session: Session::new(move || wake.request_repaint()),
+            stats: None,
             network: Network::Automatic,
             upnp: false,
             routed: false,
@@ -344,6 +348,10 @@ impl Desktop {
                     bytes(p.total_size)
                 )),
             );
+            let now = Instant::now();
+            self.stats
+                .get_or_insert_with(|| stats::TransferStats::new(now, p.total_bytes))
+                .show(ui, now, p.total_bytes, p.total_size);
         } else {
             ui.label(if self.draft == Draft::Receive {
                 "Preparing the transfer…"
@@ -362,7 +370,11 @@ impl Desktop {
     }
 
     fn screen(&mut self, ui: &mut Ui) {
-        match self.session.snapshot() {
+        let state = self.session.snapshot();
+        if !matches!(state, State::Transferring { progress: Some(_) }) {
+            self.stats = None;
+        }
+        match state {
             State::Idle if self.draft == Draft::Receive => self.receive_form(ui),
             State::Idle => self.home(ui),
             State::Preparing | State::Opening | State::Connecting => {
