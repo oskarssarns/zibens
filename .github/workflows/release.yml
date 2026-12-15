@@ -70,7 +70,7 @@ jobs:
           mkdir -p "$app/MacOS" "$app/Resources"
           cp assets/icons/zibens.icns "$app/Resources/"
           lipo -create target/release/zibens target/x86_64-apple-darwin/release/zibens -output "$app/MacOS/zibens"
-          lipo -verify_arch arm64 x86_64 "$app/MacOS/zibens"
+          lipo "$app/MacOS/zibens" -verify_arch arm64 x86_64
           python3 - <<'PY'
           import os, plistlib
           with open("Zibens.app/Contents/Info.plist", "wb") as file:
