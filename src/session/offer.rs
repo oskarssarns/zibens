@@ -37,7 +37,7 @@ impl Candidate {
         SystemRandom::new().fill(&mut challenge).map_err(|_| {
             io::Error::other("Could not verify that the receiver is still connected.")
         })?;
-        security::server_until(&mut self.stream, deadline, |io| {
+        security::exchange_until(&mut self.stream, deadline, |io| {
             io.write_all(&[CONFIRM])?;
             io.write_all(&challenge)?;
             io.flush()?;

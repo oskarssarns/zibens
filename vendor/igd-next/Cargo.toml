@@ -1,0 +1,25 @@
+[package]
+authors = ["Darius C", "Simon Bernier St-Pierre <sbernierstpierre@gmail.com>"]
+description = "Internet Gateway Protocol client"
+edition = "2021"
+homepage = "https://github.com/dariusc93/rust-igd"
+keywords = ["igd", "upnp", "tokio"]
+license = "MIT"
+rust-version = "1.88.0"
+name = "igd-next"
+categories = ["network-programming"]
+publish = false
+repository = "https://github.com/dariusc93/rust-igd"
+version = "0.18.0"
+
+[dependencies]
+attohttpc = { version = "0.30.0", default-features = false }
+log = "0.4"
+rand = "0.10"
+thiserror = "2.0.18"
+url = "2"
+xmltree = "0.10"
+xml-rs = "0.8"
+
+[features]
+ipv6 = []

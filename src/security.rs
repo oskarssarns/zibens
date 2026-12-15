@@ -32,19 +32,9 @@ pub type VerificationCode = [&'static str; 6];
 pub(crate) trait TlsIo: Read + Write {}
 impl<T: Read + Write> TlsIo for T {}
 
-/// Run a sender approval exchange within one deadline, including every TLS record fragment.
-pub(crate) fn server_until<T>(
-    stream: &mut SenderStream,
-    deadline: Instant,
-    exchange: impl FnOnce(&mut dyn TlsIo) -> io::Result<T>,
-) -> io::Result<T> {
-    DeadlineSocket::new(&stream.sock, deadline)
-        .run(|socket| exchange(&mut Stream::new(&mut stream.conn, socket)))
-}
-
-/// Run a receiver approval exchange within one deadline and restore data timeouts on success.
-pub(crate) fn client_until<T>(
-    stream: &mut ReceiverStream,
+/// Enforce one deadline across TLS fragments, then restore data timeouts.
+pub(crate) fn exchange_until<T, S: rustls::SideData>(
+    stream: &mut StreamOwned<impl std::ops::DerefMut<Target = ConnectionCommon<S>>, TcpStream>,
     deadline: Instant,
     exchange: impl FnOnce(&mut dyn TlsIo) -> io::Result<T>,
 ) -> io::Result<T> {
@@ -316,5 +306,40 @@ impl Write for DeadlineSocket<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, thread};
+
+    #[test]
+    fn both_the_pinned_certificate_and_invitation_secret_are_required() {
+        for (wrong_pin, wrong_secret) in [(false, false), (true, false), (false, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Credentials::new().unwrap();
+            let mut invite = Invitation::new(
+                vec!["192.168.0.1:1234".parse().unwrap()],
+                server.fingerprint(),
+            )
+            .unwrap();
+            let secret = invite.secret;
+            invite.fingerprint[0] ^= u8::from(wrong_pin);
+            invite.secret[0] ^= u8::from(wrong_secret);
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let peer = thread::spawn(move || {
+                server
+                    .accept(listener.accept().unwrap().0, &secret)
+                    .map(|(_, code)| code)
+            });
+            let client = connect(socket, &invite).map(|(_, code)| code);
+            let sender = peer.join().unwrap();
+            if wrong_pin || wrong_secret {
+                assert!(client.is_err() && sender.is_err());
+            } else {
+                assert_eq!(client.unwrap(), sender.unwrap());
+            }
+        }
     }
 }

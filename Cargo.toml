@@ -1,6 +1,6 @@
 [package]
 name = "zibens"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Direct, sender-approved desktop file transfers"
@@ -27,7 +27,7 @@ cap-std = "3.4"
 dirs = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 if-addrs = "0.14"
-igd-next = "0.18"
+igd-next = { path = "vendor/igd-next" }
 # Application code is Rust. Both TLS crates share ring, which includes C and assembly.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rfd = "0.15"
@@ -44,7 +44,7 @@ embed-resource = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
