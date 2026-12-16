@@ -14,17 +14,16 @@ use rustls::{
 };
 use subtle::ConstantTimeEq;
 
-use crate::invite::Invitation;
+use crate::invite::{Invitation, LinkKind};
 
-const ALPN: &[u8] = b"zibens/1";
 const SERVER_NAME: &str = "zibens.invalid";
 const EXPORT_LABEL: &[u8] = b"EXPORTER-Zibens-v1-verification";
 const SECRET_ACCEPTED: u8 = 1;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(8);
 const DATA_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(crate) type SenderStream = StreamOwned<ServerConnection, TcpStream>;
-pub(crate) type ReceiverStream = StreamOwned<ClientConnection, TcpStream>;
+pub(crate) type ServerStream = StreamOwned<ServerConnection, TcpStream>;
+pub(crate) type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 
 /// Six ordered symbols, each with its stable spoken name.
 pub type VerificationCode = [&'static str; 6];
@@ -49,7 +48,7 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(crate) fn new(kind: LinkKind) -> io::Result<Self> {
         let identity = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])
             .map_err(io::Error::other)?;
         let certificate = identity.cert.der().clone();
@@ -61,7 +60,7 @@ impl Credentials {
             .with_no_client_auth()
             .with_single_cert(vec![certificate], private_key.into())
             .map_err(io::Error::other)?;
-        config.alpn_protocols = vec![ALPN.to_vec()];
+        config.alpn_protocols = vec![kind.alpn().to_vec()];
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         config.max_early_data_size = 0;
@@ -79,10 +78,10 @@ impl Credentials {
         &self,
         socket: TcpStream,
         secret: &[u8; 32],
-    ) -> io::Result<(SenderStream, VerificationCode)> {
+    ) -> io::Result<(ServerStream, VerificationCode)> {
         let mut conn = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
         let mut timed = DeadlineSocket::new(&socket, Instant::now() + HANDSHAKE_LIMIT);
-        finish_handshake(&mut conn, &mut timed)?;
+        finish_handshake(&mut conn, &mut timed, &self.config.alpn_protocols[0])?;
         let mut tls = Stream::new(&mut conn, &mut timed);
         let mut presented = [0; 32];
         tls.read_exact(&mut presented)?;
@@ -103,7 +102,7 @@ impl Credentials {
 pub(crate) fn connect(
     socket: TcpStream,
     invite: &Invitation,
-) -> io::Result<(ReceiverStream, VerificationCode)> {
+) -> io::Result<(ClientStream, VerificationCode)> {
     let provider = Arc::new(default_provider());
     let verifier = PinnedCertificate {
         fingerprint: invite.fingerprint,
@@ -115,14 +114,14 @@ pub(crate) fn connect(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![invite.kind.alpn().to_vec()];
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
     config.enable_sni = false;
     let name = ServerName::try_from(SERVER_NAME).map_err(io::Error::other)?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
     let mut timed = DeadlineSocket::new(&socket, Instant::now() + HANDSHAKE_LIMIT);
-    finish_handshake(&mut conn, &mut timed)?;
+    finish_handshake(&mut conn, &mut timed, invite.kind.alpn())?;
     let mut tls = Stream::new(&mut conn, &mut timed);
     tls.write_all(&invite.secret)?;
     tls.flush()?;
@@ -197,11 +196,12 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 fn finish_handshake<S>(
     conn: &mut ConnectionCommon<S>,
     socket: &mut DeadlineSocket<'_>,
+    protocol: &[u8],
 ) -> io::Result<()> {
     while conn.is_handshaking() {
         conn.complete_io(socket)?;
     }
-    if conn.alpn_protocol() != Some(ALPN) {
+    if conn.alpn_protocol() != Some(protocol) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Incompatible Zibens protocol",
@@ -248,7 +248,7 @@ fn verification_code<S>(conn: &ConnectionCommon<S>) -> io::Result<VerificationCo
         "☂ Umbrella",
     ];
     let material = conn
-        .export_keying_material([0; 6], EXPORT_LABEL, Some(ALPN))
+        .export_keying_material([0; 6], EXPORT_LABEL, conn.alpn_protocol())
         .map_err(io::Error::other)?;
     Ok(material.map(|byte| SYMBOLS[usize::from(byte & 31)]))
 }
@@ -316,14 +316,22 @@ mod tests {
 
     #[test]
     fn both_the_pinned_certificate_and_invitation_secret_are_required() {
-        for (wrong_pin, wrong_secret) in [(false, false), (true, false), (false, true)] {
+        for (wrong_pin, wrong_secret, wrong_role) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let server = Credentials::new().unwrap();
+            let server = Credentials::new(LinkKind::Share).unwrap();
             let mut invite = Invitation::new(
                 vec!["192.168.0.1:1234".parse().unwrap()],
                 server.fingerprint(),
             )
             .unwrap();
+            if wrong_role {
+                invite.kind = LinkKind::Receive;
+            }
             let secret = invite.secret;
             invite.fingerprint[0] ^= u8::from(wrong_pin);
             invite.secret[0] ^= u8::from(wrong_secret);
@@ -335,7 +343,7 @@ mod tests {
             });
             let client = connect(socket, &invite).map(|(_, code)| code);
             let sender = peer.join().unwrap();
-            if wrong_pin || wrong_secret {
+            if wrong_pin || wrong_secret || wrong_role {
                 assert!(client.is_err() && sender.is_err());
             } else {
                 assert_eq!(client.unwrap(), sender.unwrap());

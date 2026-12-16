@@ -2,10 +2,10 @@ use super::{
     APPROVED, CONFIRM, CONFIRM_TIMEOUT, Command, DECLINED, Job, OFFER_LIFETIME, PRESENT, Peer,
     State, TRANSFER_IDLE_TIMEOUT, TrackedSocket, cancelled, read_byte, socket_timeouts, write_byte,
 };
+use super::{ListenOptions, Transfer};
 use crate::invite::Invitation;
 use crate::network::Listener;
-use crate::security::{self, Credentials, SenderStream};
-use crate::transfer::{self, Selection};
+use crate::security::{self, Credentials, ServerStream};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
 use std::net::Shutdown;
@@ -18,13 +18,13 @@ const MAX_HANDSHAKES: usize = 4;
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(120);
 
 struct Candidate {
-    stream: SenderStream,
+    stream: ServerStream,
     guard: TrackedSocket,
     code: security::VerificationCode,
 }
 
 impl Candidate {
-    // While the code is displayed the receiver sends nothing until challenged.
+    // While the code is displayed the connecting peer sends nothing until challenged.
     // EOF, a TLS alert, or unsolicited input retires this pending connection.
     fn still_waiting(&self) -> bool {
         matches!(self.stream.sock.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -35,7 +35,7 @@ impl Candidate {
         let deadline = expires_at.min(Instant::now() + CONFIRM_TIMEOUT);
         let mut challenge = [0; super::CHALLENGE_LEN];
         SystemRandom::new().fill(&mut challenge).map_err(|_| {
-            io::Error::other("Could not verify that the receiver is still connected.")
+            io::Error::other("Could not verify that the other person is still connected.")
         })?;
         security::exchange_until(&mut self.stream, deadline, |io| {
             io.write_all(&[CONFIRM])?;
@@ -60,9 +60,11 @@ struct Offer {
 }
 
 impl Offer {
-    fn new(listener: &Listener) -> io::Result<Self> {
-        let credentials = Credentials::new()?;
-        let invitation = Invitation::new(listener.endpoints().to_vec(), credentials.fingerprint())?;
+    fn new(listener: &Listener, kind: crate::invite::LinkKind) -> io::Result<Self> {
+        let credentials = Credentials::new(kind)?;
+        let mut invitation =
+            Invitation::new(listener.endpoints().to_vec(), credentials.fingerprint())?;
+        invitation.kind = kind;
         Ok(Self {
             credentials,
             link: invitation.encode().into(),
@@ -118,11 +120,11 @@ impl Offer {
         Ok(())
     }
 
-    fn await_receiver(
+    fn await_peer(
         &self,
         job: &Arc<Job>,
         listener: &Listener,
-        commands: Receiver<Command>,
+        commands: &Receiver<Command>,
     ) -> io::Result<Candidate> {
         let (ready, completed) = mpsc::sync_channel(MAX_HANDSHAKES);
         let mut handshaking = 0;
@@ -210,22 +212,49 @@ impl Offer {
     }
 }
 
-pub(super) fn send(
+pub(super) fn host(
     job: &Arc<Job>,
     commands: Receiver<Command>,
-    mut selection: Selection,
-    network: crate::network::Network,
-    port_mapping: bool,
+    transfer: Transfer,
+    options: ListenOptions,
 ) -> io::Result<String> {
     job.publish(State::Opening)?;
-    let mut listener = Listener::bind(&job.cancelled, network, port_mapping)?;
-    let offer = Offer::new(&listener)?;
+    let listener = Listener::bind(&job.cancelled, options.network, options.port_mapping)?;
+    host_bound(
+        job,
+        commands,
+        transfer,
+        listener,
+        options.temporary_firewall,
+    )
+}
+
+pub(super) fn host_bound(
+    job: &Arc<Job>,
+    commands: Receiver<Command>,
+    transfer: Transfer,
+    mut listener: Listener,
+    _temporary_firewall: bool,
+) -> io::Result<String> {
+    job.check_live()?;
+    #[cfg(target_os = "linux")]
+    let firewall = if _temporary_firewall {
+        listener
+            .mapped_address()
+            .map(|addr| crate::firewall::open(addr, OFFER_LIFETIME))
+            .transpose()?
+    } else {
+        None
+    };
+    let offer = Offer::new(&listener, transfer.host_kind())?;
     offer.show(job, None)?;
-    let mut receiver = offer.await_receiver(job, &listener, commands)?;
-    listener.check_network(receiver.stream.sock.peer_addr()?.ip())?;
+    let mut peer = offer.await_peer(job, &listener, &commands)?;
+    listener.check_network(peer.stream.sock.peer_addr()?.ip())?;
     listener.close_listener();
     drop(offer);
-    socket_timeouts(&receiver.stream.sock, TRANSFER_IDLE_TIMEOUT)?;
-    write_byte(&mut receiver.stream, APPROVED)?;
-    transfer::send(&mut receiver.stream, &mut selection, |p| job.progress(p))
+    socket_timeouts(&peer.stream.sock, TRANSFER_IDLE_TIMEOUT)?;
+    write_byte(&mut peer.stream, APPROVED)?;
+    #[cfg(target_os = "linux")]
+    drop(firewall);
+    transfer.run(&mut peer.stream, job, commands)
 }

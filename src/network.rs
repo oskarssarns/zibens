@@ -97,6 +97,30 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
+    #[cfg(test)]
+    pub(crate) fn loopback() -> (Self, SocketAddr) {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        // Keep loopback out of the invitation. Tests connect to addr directly.
+        (
+            Self {
+                sockets: vec![socket],
+                endpoints: vec!["192.168.0.1:1234".parse().unwrap()],
+                local_only: true,
+                pinned: None,
+                _lease: None,
+            },
+            addr,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mapped_address(&self) -> Option<SocketAddr> {
+        self._lease.as_ref()?;
+        self.endpoints.first().copied()
+    }
+
     pub(crate) fn bind(
         cancelled: &AtomicBool,
         network: Network,
@@ -230,7 +254,7 @@ impl Attempt {
             Self::Connect(ConnectionReset | ConnectionAborted) => "connection closed",
             Self::Connect(_) => "could not connect",
             Self::Verify(TimedOut | WouldBlock) => "verification timed out",
-            Self::Verify(_) => "could not verify the sender",
+            Self::Verify(_) => "could not verify the link creator",
         }
     }
 }
@@ -251,13 +275,13 @@ fn connection_error(attempts: &[(IpAddr, Attempt)], private_only: bool) -> io::E
         .iter()
         .any(|(_, a)| matches!(a, Attempt::Verify(_)))
     {
-        "A device answered, but Zibens couldn’t verify the sender. Ask the sender for a new link through a trusted channel."
+        "A device answered, but Zibens couldn’t verify the link creator. Ask the link creator for a new link through a trusted channel."
     } else if has(PermissionDenied) {
         "This device blocked a connection attempt. Check that Zibens can make outgoing connections."
     } else if private_only {
-        "This link works only on a private network. Check that you and the sender are on the same local network or shared VPN."
+        "This link works only on a private network. Check that you and the link creator are on the same local network or shared VPN."
     } else if has(ConnectionRefused) {
-        "The connection was refused. Ask the sender to check that the link is still open and send a fresh one if needed."
+        "The connection was refused. Ask the link creator to check that the link is still open and send a fresh one if needed."
     } else if attempts.iter().all(|(_, a)| {
         matches!(
             a,
@@ -267,7 +291,7 @@ fn connection_error(attempts: &[(IpAddr, Attempt)], private_only: bool) -> io::E
     }) {
         "No reachable address in this link. Check your internet or VPN connection and try again."
     } else {
-        "Couldn’t reach the sender. Ask them to keep the sharing window open and check that their firewall allows incoming connections to Zibens."
+        "Couldn’t reach the link creator. Ask them to keep the link window open and check that their firewall allows incoming connections to Zibens."
     };
     io::Error::new(
         io::ErrorKind::NotConnected,

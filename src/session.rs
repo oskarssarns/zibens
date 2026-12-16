@@ -2,7 +2,7 @@
 
 mod offer;
 
-use crate::invite::Invitation;
+use crate::invite::{Invitation, LinkKind};
 use crate::network;
 pub use crate::network::{Network, addresses};
 use crate::protocol::Manifest;
@@ -59,6 +59,9 @@ pub enum State {
     Verifying {
         code: VerificationCode,
     },
+    ConfirmSend {
+        code: VerificationCode,
+    },
     ReviewIncoming {
         files: Arc<[(String, u64)]>,
         total_bytes: u64,
@@ -74,9 +77,18 @@ pub enum State {
     },
 }
 
+#[derive(Clone)]
+pub struct ListenOptions {
+    pub network: Network,
+    pub port_mapping: bool,
+    pub temporary_firewall: bool,
+}
+
 enum Command {
     Select(Vec<PathBuf>),
-    Create(Network, bool),
+    Create(ListenOptions),
+    SendTo(String, bool),
+    ConfirmSend,
     Decide { id: u64, approve: bool },
     AcceptIncoming,
     Cancel,
@@ -128,8 +140,11 @@ impl Session {
                     total_bytes: selection.total_bytes(),
                 })?;
                 match commands.recv() {
-                    Ok(Command::Create(network, port_mapping)) => {
-                        return offer::send(job, commands, selection, network, port_mapping);
+                    Ok(Command::Create(options)) => {
+                        return offer::host(job, commands, Transfer::Send(selection), options);
+                    }
+                    Ok(Command::SendTo(link, routed)) => {
+                        return join(job, commands, link, Transfer::Send(selection), routed);
                     }
                     Ok(Command::Select(next)) => paths = next,
                     _ => return Err(cancelled()),
@@ -143,11 +158,42 @@ impl Session {
     }
 
     pub fn create_offer_on(&mut self, network: Network, port_mapping: bool) {
+        self.share(ListenOptions {
+            network,
+            port_mapping,
+            temporary_firewall: false,
+        });
+    }
+
+    pub fn share(&mut self, options: ListenOptions) {
+        self.start_selected(Command::Create(options));
+    }
+
+    pub fn send_to(&mut self, link: String, routed: bool) {
+        self.start_selected(Command::SendTo(link, routed));
+    }
+
+    fn start_selected(&mut self, command: Command) {
         let mut inner = self.job.inner();
-        if matches!(inner.state, State::Ready { .. })
-            && self.command(Command::Create(network, port_mapping))
-        {
-            inner.state = State::Opening;
+        let next = if matches!(command, Command::SendTo(..)) {
+            State::Connecting
+        } else {
+            State::Opening
+        };
+        if matches!(inner.state, State::Ready { .. }) && self.command(command) {
+            inner.state = next;
+        }
+    }
+
+    pub fn receive_link(&mut self, path: PathBuf, options: ListenOptions) {
+        self.start(State::Opening, move |job, commands| {
+            offer::host(job, commands, Transfer::receive(path)?, options)
+        });
+    }
+
+    pub fn confirm_send(&self) {
+        if matches!(self.job.inner().state, State::ConfirmSend { .. }) {
+            self.command(Command::ConfirmSend);
         }
     }
 
@@ -157,7 +203,13 @@ impl Session {
 
     pub fn connect_routed(&mut self, invitation: String, destination: PathBuf, routed: bool) {
         self.start(State::Connecting, move |job, commands| {
-            receive(job, commands, invitation, destination, routed)
+            join(
+                job,
+                commands,
+                invitation,
+                Transfer::receive(destination)?,
+                routed,
+            )
         });
     }
 
@@ -343,28 +395,82 @@ impl Drop for TrackedSocket {
     }
 }
 
-fn receive(
+enum Transfer {
+    Send(Selection),
+    Receive(PathBuf, transfer::Destination),
+}
+
+impl Transfer {
+    fn receive(path: PathBuf) -> io::Result<Self> {
+        let destination = transfer::Destination::open(&path).map_err(|error| {
+            io::Error::new(error.kind(), "Couldn’t open the destination folder. Choose a folder you can access and try again.")
+        })?;
+        Ok(Self::Receive(path, destination))
+    }
+
+    fn host_kind(&self) -> LinkKind {
+        match self {
+            Self::Send(_) => LinkKind::Share,
+            Self::Receive(..) => LinkKind::Receive,
+        }
+    }
+
+    fn run(
+        self,
+        stream: &mut (impl Read + Write),
+        job: &Job,
+        commands: Receiver<Command>,
+    ) -> io::Result<String> {
+        job.publish(State::Transferring { progress: None })?;
+        match self {
+            Self::Send(mut selection) => {
+                transfer::send(stream, &mut selection, |p| job.progress(p))
+            }
+            Self::Receive(path, destination) => transfer::receive(
+                stream,
+                &destination,
+                &job.cancelled,
+                |manifest| review_incoming(job, commands, &path, manifest),
+                |p| job.progress(p),
+            ),
+        }
+    }
+}
+
+fn join(
     job: &Arc<Job>,
     commands: Receiver<Command>,
     link: String,
-    path: PathBuf,
+    transfer: Transfer,
     routed: bool,
 ) -> io::Result<String> {
     let invitation = Invitation::parse(&link)?;
     drop(link);
-    let destination = transfer::Destination::open(&path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            "Couldn’t open the destination folder. Choose a folder you can access and try again.",
-        )
-    })?;
-    let (mut stream, code, _guard) =
+    if invitation.kind == transfer.host_kind() {
+        return Err(io::Error::other(match invitation.kind {
+            LinkKind::Share => "This link offers files. Use Receive files to open it.",
+            LinkKind::Receive => {
+                "This is a receive link. Choose Share files, select files and use the receiver’s link."
+            }
+        }));
+    }
+    let (stream, code, _guard) =
         network::dial(&invitation.endpoints, &job.cancelled, routed, |socket| {
             let guard = job.track(&socket)?;
             let (stream, code) = security::connect(socket, &invitation)?;
             Ok((stream, code, guard))
         })?;
     drop(invitation);
+    connected(job, commands, transfer, stream, code)
+}
+
+fn connected(
+    job: &Job,
+    commands: Receiver<Command>,
+    transfer: Transfer,
+    mut stream: security::ClientStream,
+    code: VerificationCode,
+) -> io::Result<String> {
     job.publish(State::Verifying { code })?;
     let approval_error = |error: io::Error| {
         if job.cancelled.load(Ordering::Acquire) {
@@ -372,11 +478,9 @@ fn receive(
         }
         let message = match error.kind() {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                "Sender approval timed out. Ask for a new link and compare the symbols again."
+                "Connection approval timed out. Ask for a new link and compare the symbols again."
             }
-            _ => {
-                "The connection closed before approval was confirmed. Ask the sender for a new link."
-            }
+            _ => "The connection closed before approval was confirmed. Ask for a new link.",
         };
         io::Error::new(error.kind(), message)
     };
@@ -385,7 +489,11 @@ fn receive(
     })
     .map_err(approval_error)?;
     match reply {
-        DECLINED => return Err(io::Error::other("The sender declined this connection.")),
+        DECLINED => {
+            return Err(io::Error::other(
+                "The other person declined this connection.",
+            ));
+        }
         CONFIRM => {}
         _ => return Err(io::Error::other("Unexpected approval message.")),
     }
@@ -400,18 +508,24 @@ fn receive(
     .map_err(approval_error)?;
     if decision != APPROVED {
         return Err(io::Error::other(
-            "The sender did not approve this connection.",
+            "The other person did not approve this connection.",
         ));
     }
     socket_timeouts(&stream.sock, TRANSFER_IDLE_TIMEOUT)?;
-    job.publish(State::Transferring { progress: None })?;
-    transfer::receive(
-        &mut stream,
-        &destination,
-        &job.cancelled,
-        |manifest| review_incoming(job, commands, &path, manifest),
-        |p| job.progress(p),
-    )
+    if matches!(transfer, Transfer::Send(_)) {
+        // The listener's permission never authorizes release of the sender's manifest.
+        job.publish(State::ConfirmSend { code })?;
+        match commands.recv_timeout(RECEIVE_REVIEW_TIMEOUT) {
+            Ok(Command::ConfirmSend) => (),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(io::Error::other(
+                    "Send confirmation timed out. No files sent.",
+                ));
+            }
+            _ => return Err(cancelled()),
+        }
+    }
+    transfer.run(&mut stream, job, commands)
 }
 
 fn review_incoming(
@@ -483,4 +597,92 @@ fn session_children_inherit_no_new_privileges_without_changing_caller() {
         State::Finished { success: true, .. }
     ));
     assert_eq!(rustix::thread::no_new_privs().unwrap(), before);
+}
+
+#[test]
+fn reverse_transfer_requires_sender_consent_and_receiver_review() {
+    fn wait(session: &Session, ready: impl Fn(&State) -> bool) -> State {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = session.snapshot();
+            if ready(&state) {
+                return state;
+            }
+            if let State::Finished { message, .. } = state {
+                panic!("{message}");
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for session");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for approve in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("example.txt");
+        std::fs::write(&source, b"example").unwrap();
+        let target = dir.path().join("received");
+        std::fs::create_dir(&target).unwrap();
+        let destination = Transfer::receive(target.clone()).unwrap();
+        let (listener, addr) = network::Listener::loopback();
+        let mut host = Session::new(|| {});
+        host.start(State::Opening, move |job, commands| {
+            offer::host_bound(job, commands, destination, listener, false)
+        });
+        let State::Offering { link, .. } = wait(&host, |s| matches!(s, State::Offering { .. }))
+        else {
+            unreachable!()
+        };
+        let invite = Invitation::parse(&link).unwrap();
+        assert_eq!(invite.kind, LinkKind::Receive);
+        let mut sender = Session::new(|| {});
+        sender.start(State::Connecting, move |job, commands| {
+            let socket = TcpStream::connect(addr)?;
+            let _guard = job.track(&socket)?;
+            let (stream, code) = security::connect(socket, &invite)?;
+            connected(
+                job,
+                commands,
+                Transfer::Send(Selection::open(&[source])?),
+                stream,
+                code,
+            )
+        });
+        let State::Offering {
+            peer: Some(peer), ..
+        } = wait(&host, |s| {
+            matches!(s, State::Offering { peer: Some(_), .. })
+        })
+        else {
+            unreachable!()
+        };
+        assert!(host.decide(peer.id, true));
+        wait(
+            &sender,
+            |s| matches!(s,State::ConfirmSend{code} if *code==peer.code),
+        );
+        assert!(matches!(
+            host.snapshot(),
+            State::Transferring { progress: None }
+        ));
+        if !approve {
+            sender.cancel();
+            wait(&host, |s| {
+                matches!(s, State::Finished { success: false, .. })
+            });
+            assert_eq!(target.read_dir().unwrap().count(), 0);
+            continue;
+        }
+        sender.confirm_send();
+        wait(&host, |s| matches!(s, State::ReviewIncoming { .. }));
+        assert_eq!(target.read_dir().unwrap().count(), 0);
+        host.accept_incoming();
+        for session in [&host, &sender] {
+            wait(session, |s| {
+                matches!(s, State::Finished { success: true, .. })
+            });
+        }
+        assert_eq!(
+            std::fs::read(target.join("example.txt")).unwrap(),
+            b"example"
+        );
+    }
 }

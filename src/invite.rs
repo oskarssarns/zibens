@@ -9,10 +9,27 @@ use crate::network::valid_endpoint;
 pub(crate) const MAX_ENDPOINTS: usize = 8;
 pub(crate) const MAX_LINK_BYTES: usize = 1024;
 const PREFIX: &str = "zibens:";
+const RECEIVE_PREFIX: &str = "zibens-receive:";
 const VERSION: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    Share,
+    Receive,
+}
+
+impl LinkKind {
+    pub(crate) fn alpn(self) -> &'static [u8] {
+        match self {
+            Self::Share => b"zibens/1",
+            Self::Receive => b"zibens/receive/1",
+        }
+    }
+}
 
 // No Debug or Display implementation: both the secret and the encoded link are credentials.
 pub(crate) struct Invitation {
+    pub(crate) kind: LinkKind,
     pub(crate) endpoints: Vec<SocketAddr>,
     pub(crate) fingerprint: [u8; 32],
     pub(crate) secret: [u8; 32],
@@ -26,6 +43,7 @@ impl Invitation {
             .fill(&mut secret)
             .map_err(|_| io::Error::other("Could not generate a secure invitation"))?;
         Ok(Self {
+            kind: LinkKind::Share,
             endpoints,
             fingerprint,
             secret,
@@ -51,14 +69,26 @@ impl Invitation {
             }
             bytes.extend_from_slice(&endpoint.port().to_be_bytes());
         }
-        format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
+        let prefix = match self.kind {
+            LinkKind::Share => PREFIX,
+            LinkKind::Receive => RECEIVE_PREFIX,
+        };
+        format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
     }
 
     pub(crate) fn parse(input: &str) -> io::Result<Self> {
         if input.len() > MAX_LINK_BYTES {
             return Err(invalid());
         }
-        let body = input.trim().strip_prefix(PREFIX).ok_or_else(invalid)?;
+        let link = input.trim();
+        let (kind, body) = if let Some(body) = link.strip_prefix(RECEIVE_PREFIX) {
+            (LinkKind::Receive, body)
+        } else {
+            (
+                LinkKind::Share,
+                link.strip_prefix(PREFIX).ok_or_else(invalid)?,
+            )
+        };
 
         let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| invalid())?;
         let mut data = bytes.as_slice();
@@ -90,6 +120,7 @@ impl Invitation {
         }
         validate(&endpoints)?;
         Ok(Self {
+            kind,
             endpoints,
             fingerprint,
             secret,
@@ -118,7 +149,7 @@ fn validate(endpoints: &[SocketAddr]) -> io::Result<()> {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "This link is incomplete or invalid. Copy the entire link from Zibens, including the zibens: prefix.",
+        "This link is incomplete or invalid. Copy the entire link from Zibens, including its prefix.",
     )
 }
 
